@@ -213,12 +213,35 @@ cargo run --release --bin certrax-bench -- \
 Recorded smoke results and environment details are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
+The resumable posting-scale harness isolates posting cardinality and can also
+exercise the production suffix CF, sampled metadata `MultiGet`, public wildcard
+query API, and full validity reconstruction:
+
+```sh
+cargo run --release --bin certrax-posting-scale -- \
+  --database /tmp/certrax-posting-scale --entries 1000000000 \
+  --sst-entries 5000000 --query-iterations 2000
+
+cargo run --release --bin certrax-posting-scale -- \
+  --production-fixture --database /tmp/certrax-posting-production \
+  --entries 1000000000 --sst-entries 5000000 \
+  --query-iterations 2000
+```
+
+The first mode is index-only. The second mode still omits CT evidence, DER,
+exact postings, and a complete certificate-metadata corpus. Both use structured
+single-domain keys and therefore measure actual posting cardinality, not a
+billion-certificate CT corpus. Existing compatible fixtures resume at a
+validated SST boundary; `--query-only` performs no fixture writes.
+
 ## Scale-validation protocol
 
-The data structure is intended for billion-certificate deployments, but this
-repository does not yet contain evidence that a particular machine sustains a
-specified millisecond percentile at that cardinality. The claim is falsified
-or supported per deployment by recording at minimum:
+The production suffix path has been measured at one billion actual posting
+keys: with an empty process-local RocksDB cache and an unevicted OS cache, p99
+for 100-result newest and historical-valid wildcard queries was 0.650 ms and
+0.860 ms. Maxima were 4.565 ms and 6.636 ms, so a universal 1 ms bound is
+falsified. This is not evidence for one billion complete certificates. A
+deployment claim is falsified or supported by recording at minimum:
 
 1. corpus certificate count, exact/suffix posting count, logical bytes, live
    SST bytes, and peak compaction bytes;
@@ -251,12 +274,13 @@ are explicit falsification cases.
 | A4 | Parsed metadata for identical DER is deterministic. | SHA-256 de-duplication rejects inconsistent reparsing. | Parse the same corpus through every adapter/version and compare serialized metadata byte-for-byte. |
 | A5 | One process owns writes to a database directory. | Process-local compare-and-batch cursor serialization. | Start a second writer process. Multi-process writers require transactional compare-and-set or external per-log ownership. |
 | A6 | The pinned Chrome v3 registry-signing key remains current; Apple registry authenticity is supplied by HTTPS because no detached signature is consumed. | Selection of trusted LogID/SPKI/endpoint tuples. | Mutate Chrome JSON/signature and require rejection; monitor the published key and exercise a controlled key-rotation update. Replace the Apple response under a controlled TLS trust anchor to test the stated boundary. |
-| A7 | Bounded scans can meet the deployment’s latency target with the working set/cache provisioned. | Millisecond queries at large cardinality. | Execute the scale-validation protocol above at target cardinality. The 3×10⁷-certificate/1.2×10⁸-posting/≈2.10×10⁸-key result is measured, including RocksDB per-query work counters; the 10⁹-certificate result remains **unproven**. |
-| A8 | RocksDB LSM write/read amplification is acceptable for suffix expansion. | Billion-entry capacity and ingest throughput. | Measure representative SST and compaction amplification; compare an FST/posting-segment implementation if suffix expansion dominates. |
+| A7 | Bounded scans can meet the deployment’s latency target with the working set/cache provisioned. | Millisecond queries at large cardinality. | Execute the scale-validation protocol above at target cardinality. The production suffix path is measured at 10⁹ actual postings: fresh-process/OS-warm p99 is 0.650 ms newest and 0.860 ms historical-valid, while maxima of 4.565 ms and 6.636 ms falsify a universal 1 ms bound. The 10⁹-complete-certificate result remains **unproven**. |
+| A8 | RocksDB LSM write/read amplification is acceptable for suffix expansion. | Billion-entry capacity and ingest throughput. | The structured single-domain 10⁹-posting suffix CF occupies 24,341,912,382 live SST bytes (24.341912382 B/posting); representative public-CT SAN distributions, concurrent writes, and compaction amplification remain to be measured. Compare an FST/posting-segment implementation if suffix expansion dominates. |
 | A9 | A full-prefix initial backfill is available for every selected log. | Construction of the first authenticated compact frontier. | Backfill each historical shard from zero; a pruned/unavailable prefix falsifies the assumption and requires importing a separately authenticated frontier. |
 | A10 | The database and bulk-work filesystems jointly have space for authenticated staging, one current merge generation, and generated SSTs, and the process can open at least 65 merge files plus RocksDB/network descriptors. | External-SST historical promotion. | Run with a constrained file-descriptor limit and near-full filesystems; the operation must fail before final visibility and resume from the durable `Building` phase after capacity is restored. |
 | A11 | The configured 1/32/1,024/32,768-day hierarchy is selective enough for the deployment's suffix/validity distribution. | Expiration-rejection latency and synopsis cardinality. | Measure bucket extrema and rejected postings on the target corpus. The daily-only 30-million run was falsified at p99 1.874 ms; the hierarchy reduced it to 16 µs. If extrema still straddle large rejection regions, introduce another versioned level geometry. |
 | A12 | Configured per-log and global range bounds fit deployment memory for the selected log count and response-size distribution. | Parallel backfill memory and request concurrency. | Block the first range while every later range completes. Tests prove that scheduling cannot pass `next_commit + c × b`; measure actual retained bytes because leaf payload sizes are variable and the asymptotic bound counts leaves. |
+| A13 | A single structured suffix and 200,100 sampled metadata records expose the same cardinality-sensitive read path as a heterogeneous CT corpus. | Interpretation of the 10⁹-posting production fixture. | Repeat with measured public-CT domain/SAN/validity distributions and complete metadata, exact postings, DER, CT evidence, concurrent ingestion, compaction, and controlled storage-cold starts. Any material LSM-shape or latency change falsifies transfer of the fixture result. |
 
 ## Bounded opportunities and risks
 
@@ -267,6 +291,10 @@ are explicit falsification cases.
 - **High impact:** the cardinality/latency protocol determines a measured shard
   count. Deterministic domain-suffix shards keep each exact/suffix query on one
   shard when one RocksDB instance cannot contain the write or compaction rate.
+- **High impact:** rebuilding the validity hierarchy scanned 10⁹ suffix
+  postings in 1,169.776 s (854,865 postings/s) under a contended host. Normal
+  ingest maintains summaries incrementally; a shadow synopsis generation or
+  checkpointed parallel reconstruction would reduce maintenance interruption.
 - **Medium impact:** broad suffixes such as TLDs create large posting lists and
   storage amplification. Public-suffix-aware admission policies could omit
   operationally irrelevant ancestors, but would change query semantics.

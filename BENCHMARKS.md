@@ -183,6 +183,144 @@ decreased by 99.15%. The post-compaction same-shape storage identity is:
 This extrapolation retains unknown public-CT systematic error and does not
 establish latency or capacity at one billion certificates.
 
+## One-billion-posting scale experiment
+
+This experiment tests one billion actual posting keys; it does not extrapolate
+from a smaller RocksDB database. The deterministic fixture uses one suffix,
+`example.com`, one millisecond between adjacent `notBefore` values, a fixed
+7,776,000,000 ms validity duration, and structured unique SHA-256-sized
+certificate identifiers. This distribution is compressible and does not model
+public-CT domain, SAN, or validity distributions.
+
+### Isolated production-format posting layer
+
+The resumable generator wrote directly sorted SSTs with the production posting
+CF options:
+
+```sh
+target/release/certrax-posting-scale \
+  --database /tmp/certrax-posting-scale-1b-20260713 \
+  --entries 1000000000 --sst-entries 5000000 \
+  --query-warmup-iterations 2000 --query-iterations 2000 \
+  --scan-results 100 --wait-for-compaction
+```
+
+Exact live-file metadata reported 1,000,000,000 entries in 200 level-6 SSTs.
+Every 5,000,000-key boundary, the final key, the manifest, and the decoded
+contiguous tail were validated. Generation took 174.462786834 s:
+
+```text
+1,000,000,000 postings / 174.462786834 s
+= 5,731,881.383687 postings/s
+
+24,341,912,382 B / 1,000,000,000 postings
+= 24.341912382 B/posting
+
+24,341,912,382 B / 2^30 B/GiB
+= 22.670172511 GiB
+```
+
+The storage ratio is specific to these structured keys and cannot be applied
+to complete certificates. A fresh process measured two 2,000-query
+distributions. “Zero warmup” means a new 256 MiB RocksDB block cache with no
+unrecorded query iterations; the OS cache was not evicted.
+
+| Cache state / query | p50 / p95 / p99 / maximum |
+|---|---:|
+| Fresh process, zero warmup: newest 100-key prefix scan | 9.875 / 12.083 / 25.917 / 125.125 µs |
+| Fresh process, zero warmup: random issued-time seek + 100 | 147.125 / 254.959 / 282.833 / 341.709 µs |
+| Fresh process, 2,000 warmups: newest | 9.292 / 14.792 / 32.375 / 186.250 µs |
+| Fresh process, 2,000 warmups: random issued-time | 11.667 / 24.208 / 38.834 / 157.000 µs |
+
+The zero-warmup timed series issued 4,000 queries and recorded 5,656 RocksDB
+block reads (1.414 reads/query) totaling 42,202,559 B
+(10,550.63975 B/query). The warmed timed series recorded zero block reads.
+These calls bypass certificate metadata and the public `RocksIndex::query`
+path; they isolate the prefix seek/scan layer.
+
+### Production suffix query path
+
+The same validated SST key ranges were imported into the actual
+`name_suffix_v1` CF. The first 270,000,000 postings had been generated directly.
+The remaining 730,000,000 were extended from the isolated fixture using
+`cp -c` followed by atomic eight-file external-SST ingestion:
+
+```sh
+target/release/certrax-posting-scale \
+  --production-fixture \
+  --production-reuse-raw-database \
+    /tmp/certrax-posting-scale-1b-20260713 \
+  --database /tmp/certrax-posting-production-1b-20260713 \
+  --entries 1000000000 --sst-entries 5000000 \
+  --ingest-files-per-batch 8 --scan-results 100 \
+  --query-warmup-iterations 2000 --query-iterations 2000 \
+  --wait-for-compaction
+```
+
+Before import, the source manifest, exact cardinality, zero-deletion condition,
+file names, file sizes, smallest/largest keys, range entry counts, contiguous
+coverage, and resume-boundary alignment were checked. `cp -c` requests
+`clonefile(2)` on this host but can fall back to an ordinary copy according to
+the local macOS `cp(1)` manual. Source and target were on the same APFS volume;
+physical block sharing was not measured. The reported 5.090730292 s and
+143,397,893 postings/s describe logical validation/import of the 730,000,000-key
+extension, not SST generation or physical-device write throughput.
+
+The final production checks reported:
+
+| Metric | Result |
+|---|---:|
+| Exact live suffix postings | 1,000,000,000 |
+| Suffix live SST bytes | 24,341,912,382 B |
+| Sampled certificate metadata | 200,100 records / 8,408,387 live SST B |
+| Exact postings / DER / CT evidence | 0 / 0 / 0 |
+| Validity summaries | 16 records / 1,635 live SST B |
+| Pending compaction bytes | 0 B |
+| Block-cache capacity | 268,435,456 B |
+
+Full validity reconstruction scanned exactly 1,000,000,000 authoritative
+suffix postings in 1,169.775769167 s and published the ready marker after
+writing 16 summaries:
+
+```text
+1,000,000,000 postings / 1,169.775769167 s
+= 854,864.689762 postings/s
+```
+
+An unrelated build was active on the host, so this is a contended elapsed-time
+observation. Process sampling during the run showed the active path in
+`rebuild_validity_summaries`, RocksDB `DBIter::Next`, and `pread`; resident
+memory remained approximately 395 MB.
+
+The production query uses `NamePattern("*.example.com")`, the public
+`RocksIndex::query` path, a 100-posting scan/result bound, snapshot-consistent
+metadata `MultiGet`, and the hierarchical validity synopsis. Fresh-process
+results follow; the OS cache was not evicted.
+
+| Cache state / production query | p50 / p95 / p99 / maximum |
+|---|---:|
+| Zero warmup: newest wildcard, 100 results | 134.583 / 270.458 / 649.708 / 4,565.375 µs |
+| Zero warmup: historical-valid wildcard, 100 results | 219.875 / 412.042 / 859.875 / 6,635.833 µs |
+| Zero warmup: fully expired wildcard | 5.834 / 10.708 / 42.500 / 75.459 µs |
+| 2,000 warmups: newest wildcard | 136.667 / 297.625 / 593.167 / 7,744.917 µs |
+| 2,000 warmups: historical-valid wildcard | 202.667 / 395.583 / 670.000 / 2,985.708 µs |
+| 2,000 warmups: fully expired wildcard | 5.000 / 5.291 / 6.625 / 11.291 µs |
+
+The zero-warmup timed series alternated 2,000 newest and 2,000 historical
+queries. It recorded 11,371 RocksDB block reads and 50,255,127 read bytes:
+
+```text
+11,371 reads / 4,000 queries = 2.84275 reads/query
+50,255,127 B / 4,000 queries = 12,563.78175 B/query
+```
+
+The fully expired query checked two summary buckets, skipped one range, and
+scanned zero postings. A separate contended run after the full rebuild produced
+newest/historical p99 values of 3.380/4.631 ms and maxima of
+27.221/36.120 ms. Thus sub-millisecond p99 was observed in the two fresh-process
+runs, while a universal 1 ms latency bound is falsified. Confidence intervals
+and controlled storage-cold measurements were not computed.
+
 ## RocksDB work-counter scaling audit
 
 The benchmark now enables RocksDB `PerfContext` count statistics only after
@@ -377,11 +515,14 @@ logs.
 
 ## Falsification boundaries
 
-- No billion-certificate corpus has been loaded. The largest measured workload
-  contains 30,000,000 certificates, 120,000,000 postings, and approximately
-  210,372,442 database keys; billion-cardinality latency remains unverified.
-- Warm-cache microsecond results and the fresh-block-cache observation do not
-  bound cold random-I/O latency because the OS cache was not evicted.
+- No billion-complete-certificate corpus has been loaded. The largest complete
+  synthetic workload contains 30,000,000 certificates, 120,000,000 postings,
+  and approximately 210,372,442 database keys. One billion actual suffix
+  postings were measured separately with one structured domain, 200,100
+  sampled metadata records, and no exact postings, DER, or CT evidence.
+- One-billion fresh-process microsecond results do not bound storage-cold random
+  I/O because the OS cache was not evicted. The zero-warmup timed series did
+  measure 11,371 RocksDB block reads / 50,255,127 B over 4,000 queries.
 - Synthetic DER and leaf bytes substantially understate real storage.
 - Sustained synthetic ingestion with four exact-query clients was measured at
   one million certificates, not at ten million or one billion. Compaction work

@@ -1,14 +1,15 @@
 //! Resumable production-format posting-index scale benchmark.
 //!
-//! This intentionally excludes CT evidence, certificate metadata, DER, and
-//! validity summaries. It isolates the cardinality-sensitive RocksDB prefix
-//! seek/scan layer and must not be reported as an end-to-end corpus benchmark.
+//! Raw mode isolates RocksDB prefix seek/scan. Production-fixture mode adds the
+//! public suffix-query path, sampled metadata, and validity summaries. Both
+//! exclude CT evidence, DER, exact postings, and a complete metadata corpus,
+//! so neither is an end-to-end certificate-corpus benchmark.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -41,7 +42,7 @@ struct Arguments {
     #[arg(long)]
     production_fixture: bool,
     /// Reuse validated SSTs from an isolated raw scale database through
-    /// platform copy-on-write cloning when extending a production fixture.
+    /// `cp -c`; the platform may fall back from cloning to a physical copy.
     #[arg(long)]
     production_reuse_raw_database: Option<PathBuf>,
     /// Target number of posting keys. Existing compatible databases resume.
@@ -69,7 +70,7 @@ struct Arguments {
     block_cache_mib: usize,
     #[arg(long, default_value_t = default_background_threads())]
     background_threads: i32,
-    /// Require the target to exist; perform no SST generation.
+    /// Require the target to exist; perform no fixture writes.
     #[arg(long)]
     query_only: bool,
     /// Wait until RocksDB reports that queued flush/compaction work is done.
@@ -149,7 +150,7 @@ struct ProductionReport {
     generated_entries: u64,
     generation_seconds: Option<f64>,
     generated_entries_per_second: Option<f64>,
-    posting_source: &'static str,
+    extension_source: &'static str,
     validity_rebuild: Option<ProductionRebuild>,
     validity_summaries_ready: bool,
     query_warmup_iterations: usize,
@@ -387,7 +388,9 @@ fn run_production_fixture(
         return Err("production last-key continuity check failed".into());
     }
 
-    seed_production_query_metadata(&index, arguments, &manifest)?;
+    if !arguments.query_only {
+        seed_production_query_metadata(&index, arguments, &manifest)?;
+    }
     let validity_rebuild = if !index.validity_summaries_ready()? {
         eprintln!(
             "posting-scale: rebuilding validity hierarchy over {} suffix postings",
@@ -497,10 +500,10 @@ fn run_production_fixture(
         generation_seconds,
         generated_entries_per_second: generation_seconds
             .map(|seconds| generated_entries as f64 / seconds),
-        posting_source: if generated_entries == 0 {
+        extension_source: if generated_entries == 0 {
             "existing validated production fixture; original ingestion source not inferred"
         } else if arguments.production_reuse_raw_database.is_some() {
-            "validated APFS copy-on-write clones from isolated production-format SSTs"
+            "validated cp -c copies from isolated production-format SSTs; cloning was requested but filesystem allocation was not measured"
         } else {
             "directly generated production-format SSTs"
         },
@@ -688,7 +691,8 @@ fn reuse_raw_posting_ssts(
             .into());
         }
         let relative_name = file.name.trim_start_matches('/');
-        if relative_name.is_empty() || Path::new(relative_name).components().count() != 1 {
+        let mut components = Path::new(relative_name).components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
             return Err(format!("raw source returned unsafe SST name {:?}", file.name).into());
         }
         let path = raw_database.join(relative_name);
@@ -764,7 +768,7 @@ fn reuse_raw_posting_ssts(
                 .status()?;
             if !status.success() {
                 return Err(format!(
-                    "copy-on-write clone failed for {} with status {status}; this reuse mode requires macOS/APFS cp -c support",
+                    "cp -c failed for {} with status {status}",
                     source.path.display()
                 )
                 .into());
