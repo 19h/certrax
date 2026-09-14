@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::model::LogId;
 
 /// Errors are explicit because ingestion callers must distinguish malformed
@@ -85,11 +87,21 @@ pub enum Error {
     #[error("HTTP operation failed: {0}")]
     Http(String),
 
+    #[error("HTTP operation failed: GET {url}: HTTP status {status}")]
+    HttpStatus {
+        url: String,
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+
     #[error("CT source request failed after {attempts} attempts: {message}")]
     SourceExhausted { attempts: usize, message: String },
 
     #[error("CT source request timed out after {milliseconds} ms")]
     SourceTimeout { milliseconds: u64 },
+
+    #[error("stream shutdown requested")]
+    Shutdown,
 
     #[error("asynchronous worker failed: {0}")]
     WorkerJoin(String),
@@ -114,6 +126,26 @@ pub enum Error {
 
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    pub(crate) const fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_rate_limited(&self) -> bool {
+        self.http_status() == Some(429)
+    }
+
+    pub(crate) const fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::HttpStatus { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -4,14 +4,15 @@
 //! `max_in_flight_ranges * range_entries` leaves can wait behind one slow range,
 //! while durable commits remain strictly increasing within each log.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::model::{CtEntry, LogId, VerifiedTreeHead};
@@ -53,13 +54,38 @@ pub struct BackfillConfig {
     pub promotion: PromotionMode,
 }
 
-/// Cloneable process-local aggregate range-fetch gate. Per-log schedulers keep
-/// their own `max_in_flight_ranges` bound; this second bound prevents the sum
-/// across a large registry selection from growing with the number of logs.
+/// Cloneable process-local range-fetch gate. It enforces the aggregate bound
+/// and retains adaptive per-log limits/cooldowns across configuration clones.
+/// Per-log schedulers still use `max_in_flight_ranges` as their hard ceiling.
 #[derive(Clone, Debug)]
 pub struct GlobalFetchConcurrency {
     maximum: usize,
     semaphore: Arc<Semaphore>,
+    sources: Arc<Mutex<HashMap<LogId, Arc<SourceFetchConcurrency>>>>,
+}
+
+#[derive(Debug)]
+struct SourceFetchConcurrency {
+    state: Mutex<SourceFetchState>,
+    changed: Notify,
+}
+
+#[derive(Debug)]
+struct SourceFetchState {
+    active: usize,
+    ceiling: usize,
+    limit: usize,
+    successes_since_increase: usize,
+    cooldown_until: Option<Instant>,
+}
+
+struct SourceFetchPermit {
+    source: Arc<SourceFetchConcurrency>,
+}
+
+pub(crate) struct FetchPermit {
+    _global: OwnedSemaphorePermit,
+    _source: SourceFetchPermit,
 }
 
 impl GlobalFetchConcurrency {
@@ -67,6 +93,7 @@ impl GlobalFetchConcurrency {
         Self {
             maximum,
             semaphore: Arc::new(Semaphore::new(maximum)),
+            sources: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -74,11 +101,186 @@ impl GlobalFetchConcurrency {
         self.maximum
     }
 
-    pub(crate) async fn acquire(&self) -> Result<OwnedSemaphorePermit> {
-        Arc::clone(&self.semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::SourceProtocol("global fetch semaphore was closed".to_owned()))
+    pub(crate) async fn acquire(
+        &self,
+        log_id: LogId,
+        per_source_maximum: usize,
+    ) -> Result<FetchPermit> {
+        let source = self.source(log_id, per_source_maximum);
+        loop {
+            source.wait_until_ready(per_source_maximum).await;
+            let global = Arc::clone(&self.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    Error::SourceProtocol("global fetch semaphore was closed".to_owned())
+                })?;
+            if let Some(source_permit) = source.try_acquire(per_source_maximum) {
+                return Ok(FetchPermit {
+                    _global: global,
+                    _source: source_permit,
+                });
+            }
+            // The source may have entered cooldown or reached a lower adaptive
+            // limit while this task waited for global capacity. Do not retain
+            // scarce global capacity while waiting for that source.
+            drop(global);
+        }
+    }
+
+    pub(crate) fn record_success(&self, log_id: LogId) {
+        if let Some(source) = self.existing_source(log_id) {
+            source.record_success();
+        }
+    }
+
+    pub(crate) fn retry_delay_after(
+        &self,
+        log_id: LogId,
+        error: &Error,
+        exponential_delay: Duration,
+    ) -> Duration {
+        let retry_delay = error.retry_after().map_or_else(
+            || {
+                if error.is_rate_limited() {
+                    exponential_delay.max(Duration::from_secs(1))
+                } else {
+                    exponential_delay
+                }
+            },
+            |retry_after| retry_after.max(exponential_delay),
+        );
+        if let Some(source) = self.existing_source(log_id) {
+            if error.is_rate_limited() {
+                source.reduce_limit(retry_delay, true);
+            } else if matches!(error, Error::SourceTimeout { .. }) {
+                source.reduce_limit(retry_delay, false);
+            }
+        }
+        retry_delay
+    }
+
+    fn source(&self, log_id: LogId, ceiling: usize) -> Arc<SourceFetchConcurrency> {
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Arc::clone(
+            sources
+                .entry(log_id)
+                .or_insert_with(|| Arc::new(SourceFetchConcurrency::new(ceiling))),
+        )
+    }
+
+    fn existing_source(&self, log_id: LogId) -> Option<Arc<SourceFetchConcurrency>> {
+        self.sources
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&log_id)
+            .cloned()
+    }
+}
+
+impl SourceFetchConcurrency {
+    fn new(ceiling: usize) -> Self {
+        Self {
+            state: Mutex::new(SourceFetchState {
+                active: 0,
+                ceiling,
+                limit: ceiling,
+                successes_since_increase: 0,
+                cooldown_until: None,
+            }),
+            changed: Notify::new(),
+        }
+    }
+
+    async fn wait_until_ready(&self, ceiling: usize) {
+        loop {
+            let changed = self.changed.notified();
+            let cooldown_until = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                Self::refresh(&mut state, ceiling);
+                if state.cooldown_until.is_none() && state.active < state.limit {
+                    return;
+                }
+                state.cooldown_until
+            };
+            if let Some(until) = cooldown_until {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => {}
+                    () = changed => {}
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ceiling: usize) -> Option<SourceFetchPermit> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Self::refresh(&mut state, ceiling);
+        if state.cooldown_until.is_some() || state.active >= state.limit {
+            return None;
+        }
+        state.active += 1;
+        Some(SourceFetchPermit {
+            source: Arc::clone(self),
+        })
+    }
+
+    fn refresh(state: &mut SourceFetchState, ceiling: usize) {
+        state.ceiling = ceiling;
+        state.limit = state.limit.min(ceiling).max(1);
+        if state
+            .cooldown_until
+            .is_some_and(|until| until <= Instant::now())
+        {
+            state.cooldown_until = None;
+        }
+    }
+
+    fn record_success(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.limit >= state.ceiling || state.cooldown_until.is_some() {
+            return;
+        }
+        state.successes_since_increase = state.successes_since_increase.saturating_add(1);
+        let threshold = state.limit.saturating_mul(16).max(16);
+        if state.successes_since_increase >= threshold {
+            state.limit += 1;
+            state.successes_since_increase = 0;
+            drop(state);
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn reduce_limit(&self, cooldown: Duration, multiplicative: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.limit = if multiplicative {
+            (state.limit / 2).max(1)
+        } else {
+            state.limit.saturating_sub(1).max(1)
+        };
+        state.successes_since_increase = 0;
+        if let Some(until) = Instant::now().checked_add(cooldown) {
+            state.cooldown_until = Some(state.cooldown_until.map_or(until, |old| old.max(until)));
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+}
+
+impl Drop for SourceFetchPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .source
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.source.changed.notify_waiters();
     }
 }
 
@@ -106,7 +308,7 @@ impl Default for BackfillConfig {
             global_fetch_concurrency: GlobalFetchConcurrency::new(128),
             max_attempts: 5,
             request_timeout: Duration::from_secs(30),
-            retry_base_delay: Duration::from_millis(100),
+            retry_base_delay: Duration::from_secs(1),
             poll_interval: Duration::from_secs(2),
             promotion: PromotionMode::AtomicBatches,
         }
@@ -190,7 +392,20 @@ pub async fn backfill_head(
     head: VerifiedTreeHead,
     config: &BackfillConfig,
 ) -> Result<BackfillOutcome> {
+    backfill_head_with_shutdown(source, index, head, config, None).await
+}
+
+pub(crate) async fn backfill_head_with_shutdown(
+    source: Arc<dyn CtLogSource>,
+    index: RocksIndex,
+    head: VerifiedTreeHead,
+    config: &BackfillConfig,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<BackfillOutcome> {
     config.validate()?;
+    if shutdown_requested(shutdown.as_ref()) {
+        return Err(Error::Shutdown);
+    }
     if source.log_id() != head.log_id {
         return Err(Error::MixedLogHead {
             expected: source.log_id(),
@@ -236,6 +451,9 @@ pub async fn backfill_head(
 
     loop {
         while let Some(entries) = pending.remove(&next_commit) {
+            if shutdown_requested(shutdown.as_ref()) {
+                return Err(Error::Shutdown);
+            }
             let count = entries.len() as u64;
             let end = next_commit
                 .checked_add(count)
@@ -296,7 +514,15 @@ pub async fn backfill_head(
             });
         }
 
-        let joined = workers.join_next().await.ok_or_else(|| {
+        let joined = if let Some(receiver) = shutdown.as_mut() {
+            tokio::select! {
+                () = wait_for_shutdown(receiver) => return Err(Error::Shutdown),
+                joined = workers.join_next() => joined,
+            }
+        } else {
+            workers.join_next().await
+        }
+        .ok_or_else(|| {
             Error::SourceProtocol(format!(
                 "scheduler stalled at leaf {next_commit} with no active range"
             ))
@@ -323,6 +549,21 @@ pub async fn backfill_head(
     }
 }
 
+pub(crate) fn shutdown_requested(shutdown: Option<&watch::Receiver<bool>>) -> bool {
+    shutdown.is_some_and(|receiver| *receiver.borrow())
+}
+
+pub(crate) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn fetch_with_retry(
     source: Arc<dyn CtLogSource>,
     head: Arc<VerifiedTreeHead>,
@@ -332,7 +573,10 @@ async fn fetch_with_retry(
 ) -> Result<FetchedRange> {
     let mut last_error = None;
     for attempt in 0..config.max_attempts {
-        let permit = config.global_fetch_concurrency.acquire().await?;
+        let permit = config
+            .global_fetch_concurrency
+            .acquire(source.log_id(), config.max_in_flight_ranges)
+            .await?;
         let request = source.fetch_verified_entries(&head, start, end);
         let response = match tokio::time::timeout(config.request_timeout, request).await {
             Ok(result) => result,
@@ -340,25 +584,39 @@ async fn fetch_with_retry(
                 milliseconds: config.request_timeout.as_millis().min(u64::MAX as u128) as u64,
             }),
         };
-        drop(permit);
         match response.and_then(|entries| validate_response(source.log_id(), start, end, entries)) {
             Ok(entries) => {
+                config
+                    .global_fetch_concurrency
+                    .record_success(source.log_id());
+                drop(permit);
                 return Ok(FetchedRange {
                     requested_start: start,
                     requested_end: end,
                     entries,
                 });
             }
-            Err(error) => last_error = Some(error.to_string()),
-        }
-
-        if attempt + 1 < config.max_attempts {
-            let exponent = attempt.min(20) as u32;
-            let delay = config
-                .retry_base_delay
-                .checked_mul(1_u32 << exponent)
-                .unwrap_or(Duration::MAX);
-            tokio::time::sleep(delay).await;
+            Err(error) => {
+                last_error = Some(error.to_string());
+                let retry_delay = if attempt + 1 < config.max_attempts {
+                    let exponent = attempt.min(20) as u32;
+                    let exponential_delay = config
+                        .retry_base_delay
+                        .checked_mul(1_u32 << exponent)
+                        .unwrap_or(Duration::MAX);
+                    Some(config.global_fetch_concurrency.retry_delay_after(
+                        source.log_id(),
+                        &error,
+                        exponential_delay,
+                    ))
+                } else {
+                    None
+                };
+                drop(permit);
+                if let Some(delay) = retry_delay {
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
     }
     Err(Error::SourceExhausted {
@@ -403,8 +661,8 @@ fn validate_response(
     Ok(entries)
 }
 
-/// Continuously polls one source. Shutdown is cooperative between completed
-/// heads; in-flight HTTP work remains bounded by `request_timeout`.
+/// Continuously polls one source. Shutdown aborts outstanding range futures;
+/// already-started RocksDB writes remain atomic and resumable.
 pub async fn stream_log(
     source: Arc<dyn CtLogSource>,
     index: RocksIndex,
@@ -417,8 +675,24 @@ pub async fn stream_log(
             return Ok(());
         }
         let previous = index.verified_head(source.log_id())?;
-        let head = source.verified_tree_head(previous.as_ref()).await?;
-        backfill_head(Arc::clone(&source), index.clone(), head, &config).await?;
+        let head = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            result = source.verified_tree_head(previous.as_ref()) => result?,
+        };
+        match backfill_head_with_shutdown(
+            Arc::clone(&source),
+            index.clone(),
+            head,
+            &config,
+            Some(shutdown.clone()),
+        )
+        .await
+        {
+            Err(Error::Shutdown) if *shutdown.borrow() => return Ok(()),
+            result => {
+                result?;
+            }
+        }
 
         tokio::select! {
             changed = shutdown.changed() => {
@@ -648,6 +922,7 @@ mod tests {
                 block_cache_bytes: 8 * 1024 * 1024,
                 write_buffer_bytes: 16 * 1024 * 1024,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();
@@ -798,6 +1073,42 @@ mod tests {
             ..BackfillConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_reduces_per_source_parallelism() {
+        let gate = GlobalFetchConcurrency::new(8);
+        let log_id = LogId::from_bytes([0x77; 32]);
+        let mut initial = Vec::new();
+        for _ in 0..4 {
+            initial.push(gate.acquire(log_id, 4).await.unwrap());
+        }
+        let error = Error::HttpStatus {
+            url: "https://example.test/".to_owned(),
+            status: 429,
+            retry_after: Some(Duration::ZERO),
+        };
+        assert_eq!(
+            gate.retry_delay_after(log_id, &error, Duration::ZERO),
+            Duration::ZERO
+        );
+        drop(initial);
+
+        let first = gate.acquire(log_id, 4).await.unwrap();
+        let second = gate.acquire(log_id, 4).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), gate.acquire(log_id, 4))
+                .await
+                .is_err(),
+            "a 429 should halve the source limit from four to two"
+        );
+        drop(first);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), gate.acquire(log_id, 4))
+                .await
+                .is_ok()
+        );
+        drop(second);
     }
 
     #[test]

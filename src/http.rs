@@ -1,4 +1,5 @@
 use futures_util::StreamExt as _;
+use reqwest::header::RETRY_AFTER;
 use url::Url;
 
 use crate::error::{Error, Result};
@@ -12,9 +13,17 @@ pub(crate) async fn get_limited(
         .get(url.clone())
         .send()
         .await
-        .map_err(|error| Error::Http(format!("GET {url}: {error}")))?
-        .error_for_status()
         .map_err(|error| Error::Http(format!("GET {url}: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::HttpStatus {
+            url: url.to_string(),
+            status: response.status().as_u16(),
+            retry_after: response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(parse_retry_after),
+        });
+    }
     if response
         .content_length()
         .is_some_and(|length| length > maximum_bytes as u64)
@@ -45,4 +54,35 @@ pub(crate) async fn get_limited(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn parse_retry_after(value: &reqwest::header::HeaderValue) -> Option<std::time::Duration> {
+    let value = value.to_str().ok()?;
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(std::time::SystemTime::now())
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_retry_after_seconds() {
+        let value = reqwest::header::HeaderValue::from_static("17");
+        assert_eq!(
+            parse_retry_after(&value),
+            Some(std::time::Duration::from_secs(17))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_retry_after() {
+        let value = reqwest::header::HeaderValue::from_static("eventually");
+        assert_eq!(parse_retry_after(&value), None);
+    }
 }

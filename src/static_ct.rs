@@ -16,10 +16,11 @@ use crate::merkle::{Hash32, empty_root};
 use crate::model::{CtEntry, EntryType, LogId, VerifiedTreeHead};
 use crate::registry::LogDescriptor;
 use crate::rfc6962::{
-    StagedEntrySource, backfill_staged_source, decode_entry, verify_digitally_signed,
+    StagedEntrySource, backfill_staged_source, backfill_staged_source_with_shutdown, decode_entry,
+    verify_digitally_signed,
 };
 use crate::store::RocksIndex;
-use crate::stream::{BackfillConfig, BackfillOutcome};
+use crate::stream::{BackfillConfig, BackfillOutcome, wait_for_shutdown};
 
 const TILE_WIDTH: u64 = 256;
 const MAX_CHECKPOINT_BYTES: usize = 128 * 1024;
@@ -181,7 +182,7 @@ impl StaticCtClient {
         let url = self.endpoint(&path)?;
         let body = match get_limited(&self.http, url, MAX_DATA_TILE_BYTES).await {
             Ok(body) => body,
-            Err(partial_error) if width < 256 => {
+            Err(partial_error) if width < 256 && partial_error.http_status() == Some(404) => {
                 // A checkpoint-specific partial tile may have become full and
                 // been removed. The immutable full-tile fallback is valid only
                 // if it exists and still parses to 256 entries; slice later.
@@ -342,6 +343,20 @@ pub async fn backfill_static_ct(
     backfill_staged_source(source, index, checkpoint, config).await
 }
 
+async fn backfill_static_ct_with_shutdown(
+    client: Arc<StaticCtClient>,
+    index: RocksIndex,
+    checkpoint: VerifiedTreeHead,
+    config: &BackfillConfig,
+    shutdown: watch::Receiver<bool>,
+) -> Result<BackfillOutcome> {
+    let source = Arc::new(CachingStaticSource {
+        client,
+        index: index.clone(),
+    });
+    backfill_staged_source_with_shutdown(source, index, checkpoint, config, Some(shutdown)).await
+}
+
 pub async fn stream_static_ct(
     client: Arc<StaticCtClient>,
     index: RocksIndex,
@@ -354,8 +369,24 @@ pub async fn stream_static_ct(
             return Ok(());
         }
         let previous = index.verified_head(client.log_id())?;
-        let checkpoint = client.signed_checkpoint(previous.as_ref()).await?;
-        backfill_static_ct(Arc::clone(&client), index.clone(), checkpoint, &config).await?;
+        let checkpoint = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            result = client.signed_checkpoint(previous.as_ref()) => result?,
+        };
+        match backfill_static_ct_with_shutdown(
+            Arc::clone(&client),
+            index.clone(),
+            checkpoint,
+            &config,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Err(Error::Shutdown) if *shutdown.borrow() => return Ok(()),
+            result => {
+                result?;
+            }
+        }
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {

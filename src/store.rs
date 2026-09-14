@@ -85,6 +85,10 @@ pub struct IndexConfig {
     pub durable_writes: bool,
     /// RocksDB background parallelism (flush and compaction workers).
     pub background_threads: i32,
+    /// Maximum number of RocksDB table files held open. A finite default
+    /// leaves descriptors available for concurrent HTTP connections and
+    /// compaction output even when a database contains many SSTs.
+    pub max_open_files: i32,
 }
 
 impl Default for IndexConfig {
@@ -96,6 +100,7 @@ impl Default for IndexConfig {
             background_threads: std::thread::available_parallelism().map_or(4, |parallelism| {
                 parallelism.get().min(i32::MAX as usize) as i32
             }),
+            max_open_files: 256,
         }
     }
 }
@@ -124,6 +129,16 @@ pub struct StorageMetrics {
     pub block_cache_capacity_bytes: u64,
     pub block_cache_usage_bytes: u64,
     pub block_cache_pinned_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct LogIngestionProgress {
+    pub log_id: LogId,
+    pub durable_entries: u64,
+    pub staged_entries: u64,
+    pub target_entries: u64,
+    pub has_staging: bool,
+    pub root_verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -175,6 +190,7 @@ impl RocksIndex {
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
         db_options.set_max_background_jobs(config.background_threads);
+        db_options.set_max_open_files(config.max_open_files);
         db_options.set_bytes_per_sync(4 * 1024 * 1024);
         db_options.set_wal_bytes_per_sync(1024 * 1024);
         db_options.set_db_write_buffer_size(config.write_buffer_bytes);
@@ -382,6 +398,25 @@ impl RocksIndex {
             .get_cf(&self.cf(CF_MERKLE_FRONTIER)?, log_id.as_bytes())?
             .map(|bytes| decode(CF_MERKLE_FRONTIER, bytes.as_ref()))
             .transpose()
+    }
+
+    /// Point-in-time progress for one log. Without an active staging
+    /// generation, staged and target entries equal the durable cursor.
+    pub fn ingestion_progress(&self, log_id: LogId) -> Result<LogIngestionProgress> {
+        let durable_entries = self.log_cursor(log_id)?;
+        let staging = self.staging_state(log_id)?;
+        Ok(LogIngestionProgress {
+            log_id,
+            durable_entries,
+            staged_entries: staging
+                .as_ref()
+                .map_or(durable_entries, |state| state.next_staged),
+            target_entries: staging
+                .as_ref()
+                .map_or(durable_entries, |state| state.target_head.tree_size),
+            has_staging: staging.is_some(),
+            root_verified: staging.is_some_and(|state| state.root_verified),
+        })
     }
 
     pub(crate) fn prepare_staging(&self, head: &VerifiedTreeHead) -> Result<StagingState> {
@@ -2077,6 +2112,7 @@ mod tests {
                 write_buffer_bytes: 16 * 1024 * 1024,
                 durable_writes: false,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();
@@ -2346,6 +2382,7 @@ mod tests {
                 write_buffer_bytes: 16 * 1024 * 1024,
                 durable_writes: false,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();
@@ -2559,6 +2596,7 @@ mod tests {
                 write_buffer_bytes: 16 * 1024 * 1024,
                 durable_writes: false,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();

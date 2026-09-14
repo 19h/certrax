@@ -35,8 +35,8 @@ pub use registry::{
 pub use rfc6962::{Rfc6962Client, backfill_rfc6962, stream_rfc6962};
 pub use static_ct::{StaticCtClient, backfill_static_ct, stream_static_ct};
 pub use store::{
-    ColumnFamilyMetrics, CommitOutcome, IndexConfig, RocksIndex, StorageMetrics,
-    ValiditySummaryRebuildOutcome,
+    ColumnFamilyMetrics, CommitOutcome, IndexConfig, LogIngestionProgress, RocksIndex,
+    StorageMetrics, ValiditySummaryRebuildOutcome,
 };
 pub use stream::{
     BackfillConfig, BackfillOutcome, CtLogSource, ExternalSstConfig, GlobalFetchConcurrency,

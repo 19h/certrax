@@ -22,7 +22,10 @@ use crate::merkle::{
 use crate::model::{CertificateInput, CtEntry, EntryType, LogId, VerifiedTreeHead};
 use crate::registry::LogDescriptor;
 use crate::store::RocksIndex;
-use crate::stream::{BackfillConfig, BackfillOutcome, PromotionMode, backfill_window_end};
+use crate::stream::{
+    BackfillConfig, BackfillOutcome, PromotionMode, backfill_window_end, shutdown_requested,
+    wait_for_shutdown,
+};
 
 const MAX_STH_BYTES: usize = 64 * 1024;
 const MAX_PROOF_BYTES: usize = 256 * 1024;
@@ -346,7 +349,23 @@ pub(crate) async fn backfill_staged_source<S>(
 where
     S: StagedEntrySource + ?Sized,
 {
+    backfill_staged_source_with_shutdown(source, index, proposed_head, config, None).await
+}
+
+pub(crate) async fn backfill_staged_source_with_shutdown<S>(
+    source: Arc<S>,
+    index: RocksIndex,
+    proposed_head: VerifiedTreeHead,
+    config: &BackfillConfig,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<BackfillOutcome>
+where
+    S: StagedEntrySource + ?Sized,
+{
     config.validate()?;
+    if shutdown_requested(shutdown.as_ref()) {
+        return Err(Error::Shutdown);
+    }
     if source.log_id() != proposed_head.log_id {
         return Err(Error::MixedLogHead {
             expected: source.log_id(),
@@ -373,7 +392,17 @@ where
 
         while next_stage < head.tree_size {
             while let Some(entries) = pending.remove(&next_stage) {
-                state = index.stage_log_batch(source.log_id(), next_stage, &entries)?;
+                if shutdown_requested(shutdown.as_ref()) {
+                    return Err(Error::Shutdown);
+                }
+                let index_for_stage = index.clone();
+                let log_id = source.log_id();
+                let expected = next_stage;
+                state = tokio::task::spawn_blocking(move || {
+                    index_for_stage.stage_log_batch(log_id, expected, &entries)
+                })
+                .await
+                .map_err(|error| Error::WorkerJoin(error.to_string()))??;
                 next_stage = state.next_staged;
             }
             if next_stage == head.tree_size {
@@ -408,7 +437,15 @@ where
                 });
             }
 
-            let joined = workers.join_next().await.ok_or_else(|| {
+            let joined = if let Some(receiver) = shutdown.as_mut() {
+                tokio::select! {
+                    () = wait_for_shutdown(receiver) => return Err(Error::Shutdown),
+                    joined = workers.join_next() => joined,
+                }
+            } else {
+                workers.join_next().await
+            }
+            .ok_or_else(|| {
                 Error::SourceProtocol(format!(
                     "RFC scheduler stalled at leaf {next_stage} with no active range"
                 ))
@@ -433,6 +470,9 @@ where
             }
         }
 
+        if shutdown_requested(shutdown.as_ref()) {
+            return Err(Error::Shutdown);
+        }
         state = match index.verify_staging_root(source.log_id()) {
             Ok(state) => state,
             Err(error) => {
@@ -446,16 +486,23 @@ where
     let maximum_batch = config.range_entries as usize;
     let index_for_promotion = index.clone();
     let state_for_promotion = state.clone();
+    let shutdown_for_promotion = shutdown.clone();
     tokio::task::spawn_blocking(move || match promotion {
         PromotionMode::ExternalSst(external)
             if index_for_promotion.log_cursor(state_for_promotion.target_head.log_id)?
                 == state_for_promotion.base_size =>
         {
+            if shutdown_requested(shutdown_for_promotion.as_ref()) {
+                return Err(Error::Shutdown);
+            }
             index_for_promotion.promote_staging_external(&state_for_promotion, &external)
         }
-        PromotionMode::AtomicBatches | PromotionMode::ExternalSst(_) => {
-            promote_verified_staging(&index_for_promotion, &state_for_promotion, maximum_batch)
-        }
+        PromotionMode::AtomicBatches | PromotionMode::ExternalSst(_) => promote_verified_staging(
+            &index_for_promotion,
+            &state_for_promotion,
+            maximum_batch,
+            shutdown_for_promotion.as_ref(),
+        ),
     })
     .await
     .map_err(|error| Error::WorkerJoin(error.to_string()))??;
@@ -479,10 +526,12 @@ where
 {
     let mut last_error = None;
     for attempt in 0..config.max_attempts {
-        let permit = config.global_fetch_concurrency.acquire().await?;
+        let permit = config
+            .global_fetch_concurrency
+            .acquire(source.log_id(), config.max_in_flight_ranges)
+            .await?;
         let response =
             tokio::time::timeout(config.request_timeout, source.entries(&head, start, end)).await;
-        drop(permit);
         let response = match response {
             Ok(result) => result,
             Err(_) => Err(Error::SourceTimeout {
@@ -493,21 +542,37 @@ where
             .and_then(|entries| validate_fetched_entries(source.log_id(), start, end, entries))
         {
             Ok(entries) => {
+                config
+                    .global_fetch_concurrency
+                    .record_success(source.log_id());
+                drop(permit);
                 return Ok(FetchedRange {
                     requested_start: start,
                     requested_end: end,
                     entries,
                 });
             }
-            Err(error) => last_error = Some(error.to_string()),
-        }
-        if attempt + 1 < config.max_attempts {
-            let exponent = attempt.min(20) as u32;
-            let delay = config
-                .retry_base_delay
-                .checked_mul(1_u32 << exponent)
-                .unwrap_or(std::time::Duration::MAX);
-            tokio::time::sleep(delay).await;
+            Err(error) => {
+                last_error = Some(error.to_string());
+                let retry_delay = if attempt + 1 < config.max_attempts {
+                    let exponent = attempt.min(20) as u32;
+                    let exponential_delay = config
+                        .retry_base_delay
+                        .checked_mul(1_u32 << exponent)
+                        .unwrap_or(std::time::Duration::MAX);
+                    Some(config.global_fetch_concurrency.retry_delay_after(
+                        source.log_id(),
+                        &error,
+                        exponential_delay,
+                    ))
+                } else {
+                    None
+                };
+                drop(permit);
+                if let Some(delay) = retry_delay {
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
     }
     Err(Error::SourceExhausted {
@@ -551,10 +616,14 @@ fn promote_verified_staging(
     index: &RocksIndex,
     state: &crate::store::StagingState,
     maximum_batch: usize,
+    shutdown: Option<&watch::Receiver<bool>>,
 ) -> Result<()> {
     let log_id = state.target_head.log_id;
     let mut cursor = index.log_cursor(log_id)?;
     while cursor < state.target_head.tree_size {
+        if shutdown_requested(shutdown) {
+            return Err(Error::Shutdown);
+        }
         let entries = index.staged_entries(log_id, cursor, maximum_batch.max(1))?;
         let end = cursor
             .checked_add(entries.len() as u64)
@@ -570,6 +639,9 @@ fn promote_verified_staging(
         cursor = end;
     }
 
+    if shutdown_requested(shutdown) {
+        return Err(Error::Shutdown);
+    }
     let anchored = index.verified_head(log_id)?.is_some_and(|head| {
         head.tree_size == state.target_head.tree_size
             && head.root_hash == state.target_head.root_hash
@@ -602,8 +674,24 @@ pub async fn stream_rfc6962(
             return Ok(());
         }
         let previous = index.verified_head(client.log_id())?;
-        let head = client.verified_tree_head(previous.as_ref()).await?;
-        backfill_rfc6962(Arc::clone(&client), index.clone(), head, &config).await?;
+        let head = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            result = client.verified_tree_head(previous.as_ref()) => result?,
+        };
+        match backfill_staged_source_with_shutdown(
+            Arc::clone(&client),
+            index.clone(),
+            head,
+            &config,
+            Some(shutdown.clone()),
+        )
+        .await
+        {
+            Err(Error::Shutdown) if *shutdown.borrow() => return Ok(()),
+            result => {
+                result?;
+            }
+        }
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -1093,6 +1181,7 @@ mod tests {
                 write_buffer_bytes: 16 * 1024 * 1024,
                 durable_writes: false,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();
@@ -1173,6 +1262,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_cancels_stalled_staged_backfill_and_preserves_progress() {
+        let (_directory, index) = database();
+        let source = Arc::new(MockRfcSource::new_stalled(100, 5));
+        let mut config = backfill_config();
+        config.global_fetch_concurrency = crate::stream::GlobalFetchConcurrency::new(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task_source = Arc::clone(&source);
+        let task_index = index.clone();
+        let head = source.head();
+        let task = tokio::spawn(async move {
+            backfill_staged_source_with_shutdown(
+                task_source,
+                task_index,
+                head,
+                &config,
+                Some(shutdown_rx),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), source.later_completed.acquire())
+            .await
+            .expect("a non-frontier range should complete")
+            .expect("test semaphore remains open")
+            .forget();
+        shutdown_tx.send(true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown should not wait for the stalled request")
+            .unwrap();
+        assert!(matches!(result, Err(Error::Shutdown)));
+
+        let progress = index.ingestion_progress(source.log_id).unwrap();
+        assert!(progress.has_staging);
+        assert_eq!(progress.target_entries, 100);
+        assert!(progress.staged_entries <= progress.target_entries);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn staged_backfill_integrates_external_sst_promotion() {
         let (_directory, index) = database();
         let work = tempfile::tempdir().unwrap();
@@ -1242,6 +1370,7 @@ mod tests {
                 write_buffer_bytes: 16 * 1024 * 1024,
                 durable_writes: false,
                 background_threads: 2,
+                ..IndexConfig::default()
             },
         )
         .unwrap();

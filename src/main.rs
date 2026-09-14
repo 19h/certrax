@@ -159,7 +159,7 @@ struct BackfillArguments {
     max_attempts: usize,
     #[arg(long, default_value_t = 30_000)]
     request_timeout_ms: u64,
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 1_000)]
     retry_base_ms: u64,
     #[arg(long, default_value_t = 2_000)]
     poll_ms: u64,
@@ -222,6 +222,8 @@ struct RegistryRow {
     rfc6962_urls: Vec<String>,
     static_monitoring_urls: Vec<String>,
 }
+
+const STREAM_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -410,7 +412,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::StreamStatic { log_ids, backfill } => {
+            eprintln!("opening database {}", cli.database.display());
             let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
             let shared_http = http_client()?;
@@ -425,7 +429,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_static_streams(clients, index, BackfillConfig::from(backfill)).await?;
         }
         Command::StreamRfc { log_ids, backfill } => {
+            eprintln!("opening database {}", cli.database.display());
             let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
             let shared_http = http_client()?;
@@ -456,7 +462,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            eprintln!("opening database {}", cli.database.display());
             let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
             let api_kinds = match api {
@@ -677,6 +685,89 @@ fn parse_log_id(value: &str) -> certrax::Result<LogId> {
     Ok(LogId::from_bytes(bytes))
 }
 
+fn spawn_stream_progress_reporter(
+    index: RocksIndex,
+    log_ids: Vec<LogId>,
+    rfc_streams: usize,
+    static_streams: usize,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    eprintln!(
+        "starting {} streams ({rfc_streams} RFC 6962, {static_streams} static CT); progress every {}s; Ctrl-C requests resumable shutdown",
+        log_ids.len(),
+        STREAM_PROGRESS_INTERVAL.as_secs()
+    );
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(STREAM_PROGRESS_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+                _ = interval.tick() => {
+                    let index = index.clone();
+                    let ids = log_ids.clone();
+                    let snapshot = tokio::task::spawn_blocking(move || {
+                        ids.into_iter()
+                            .map(|log_id| index.ingestion_progress(log_id))
+                            .collect::<certrax::Result<Vec<_>>>()
+                    })
+                    .await;
+                    match snapshot {
+                        Ok(Ok(progress)) => print_stream_progress(&progress),
+                        Ok(Err(error)) => eprintln!("progress unavailable: {error}"),
+                        Err(error) => eprintln!("progress worker failed: {error}"),
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn print_stream_progress(progress: &[certrax::LogIngestionProgress]) {
+    let mut downloading = 0_usize;
+    let mut verifying = 0_usize;
+    let mut promoting = 0_usize;
+    let mut polling = 0_usize;
+    let mut staged = 0_u128;
+    let mut durable = 0_u128;
+    let mut target = 0_u128;
+    for log in progress {
+        staged += u128::from(log.staged_entries);
+        durable += u128::from(log.durable_entries);
+        target += u128::from(log.target_entries);
+        if !log.has_staging {
+            polling += 1;
+        } else if log.staged_entries < log.target_entries {
+            downloading += 1;
+        } else if !log.root_verified {
+            verifying += 1;
+        } else {
+            promoting += 1;
+        }
+    }
+    eprintln!(
+        "progress: logs={} downloading={downloading} verifying={verifying} promoting={promoting} polling={polling} fetched={staged}/{target} ({:.2}%) indexed={durable}/{target} ({:.2}%)",
+        progress.len(),
+        progress_percent(staged, target),
+        progress_percent(durable, target),
+    );
+}
+
+fn progress_percent(value: u128, target: u128) -> f64 {
+    if target == 0 {
+        0.0
+    } else {
+        100.0 * value as f64 / target as f64
+    }
+}
+
 async fn run_rfc_streams(
     clients: Vec<Arc<Rfc6962Client>>,
     index: RocksIndex,
@@ -684,6 +775,13 @@ async fn run_rfc_streams(
 ) -> certrax::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     forward_shutdown_signal(shutdown_tx.clone());
+    spawn_stream_progress_reporter(
+        index.clone(),
+        clients.iter().map(|client| client.log_id()).collect(),
+        clients.len(),
+        0,
+        shutdown_rx.clone(),
+    );
 
     let mut workers = JoinSet::new();
     for client in clients {
@@ -728,6 +826,13 @@ async fn run_static_streams(
 ) -> certrax::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     forward_shutdown_signal(shutdown_tx.clone());
+    spawn_stream_progress_reporter(
+        index.clone(),
+        clients.iter().map(|client| client.log_id()).collect(),
+        0,
+        clients.len(),
+        shutdown_rx.clone(),
+    );
 
     let mut workers = JoinSet::new();
     for client in clients {
@@ -773,6 +878,20 @@ async fn run_mixed_streams(
 ) -> certrax::Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     forward_shutdown_signal(shutdown_tx.clone());
+    let rfc_count = rfc_clients.len();
+    let static_count = static_clients.len();
+    let log_ids = rfc_clients
+        .iter()
+        .map(|client| client.log_id())
+        .chain(static_clients.iter().map(|client| client.log_id()))
+        .collect();
+    spawn_stream_progress_reporter(
+        index.clone(),
+        log_ids,
+        rfc_count,
+        static_count,
+        shutdown_rx.clone(),
+    );
 
     let mut workers = JoinSet::new();
     for client in rfc_clients {
@@ -829,6 +948,7 @@ async fn run_mixed_streams(
 fn forward_shutdown_signal(sender: watch::Sender<bool>) {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
+        eprintln!("shutdown requested; preserving resumable staging state...");
         let _ = sender.send(true);
     });
 }

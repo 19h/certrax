@@ -191,6 +191,17 @@ cargo run --release -- --database ./certrax.db rebuild-validity-summaries
 cargo run --release -- --database ./certrax.db stats
 ```
 
+Range concurrency values are ceilings. A `429 Too Many Requests` response
+halves the affected log's active range limit, applies one shared cooldown for
+that log, and honors `Retry-After`; sustained successful fetches increase the
+limit gradually. Request timeouts reduce the limit by one. The default retry
+base is one second. RocksDB also keeps at most 256 table files open by default,
+leaving file descriptors available for HTTP connections and compaction output
+when an index contains hundreds of SSTs. Streaming commands write aggregate
+download/index progress to stderr every five seconds. SIGINT/SIGTERM cancels
+head requests and range schedulers, preserves committed staging batches, and
+checks for shutdown between promotion batches so the next run can resume.
+
 A new log starts at leaf zero because root authentication requires the complete
 prefix or an equivalent authenticated frontier. Backfills can therefore be
 large; staging bounds RAM but temporarily duplicates the unpromoted disk data.
@@ -308,10 +319,11 @@ are explicit falsification cases.
 - **Medium impact:** registry refresh currently occurs at process start. A
   long-running supervisor can refresh snapshots and add newly qualified logs
   without restarting existing per-log workers.
-- **Medium impact:** the shared global semaphore now bounds aggregate data-range
-  fetches across selected logs. Static-CT issuer retrieval retains a separate
-  per-client bound of 32, so nested issuer HTTP concurrency is not governed by
-  `global_in_flight_ranges`.
+- **Medium impact:** the shared global semaphore bounds aggregate data-range
+  fetches across selected logs, while per-log adaptive limits and cooldowns
+  respond to rate limiting and timeouts. Static-CT issuer retrieval retains a
+  separate per-client bound of 32, though issuer work occurs inside a range
+  fetch and therefore retains its global range permit.
 - **Medium impact:** the lookahead invariant bounds pending leaves per log, but
   aggregate pending bytes still scale with the number of selected logs and
   variable CT leaf payload sizes. A global byte-weighted semaphore would bound
