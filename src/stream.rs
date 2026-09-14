@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,7 +43,15 @@ pub trait CtLogSource: Send + Sync + 'static {
 
 #[derive(Clone, Debug)]
 pub struct BackfillConfig {
+    /// Only continuous streams use this: initialize untracked logs at the signed head.
+    /// Existing durable or staged progress is always resumed.
+    pub start_at_head: bool,
     pub range_entries: u64,
+    /// Maximum entries per staging/promotion batch, independent of HTTP ranges.
+    pub commit_batch_entries: usize,
+    /// Coalescing stops at this approximate payload budget. A single fetched
+    /// range is never split, so it can exceed this budget.
+    pub commit_batch_bytes: usize,
     pub max_in_flight_ranges: usize,
     /// Shared across clones of this configuration, bounding the aggregate
     /// number of range fetches across every concurrently streamed log.
@@ -62,6 +71,8 @@ pub struct GlobalFetchConcurrency {
     maximum: usize,
     semaphore: Arc<Semaphore>,
     sources: Arc<Mutex<HashMap<LogId, Arc<SourceFetchConcurrency>>>>,
+    rate_limits: Arc<AtomicU64>,
+    timeouts: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -94,11 +105,23 @@ impl GlobalFetchConcurrency {
             maximum,
             semaphore: Arc::new(Semaphore::new(maximum)),
             sources: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits: Arc::new(AtomicU64::new(0)),
+            timeouts: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub const fn maximum(&self) -> usize {
         self.maximum
+    }
+
+    /// Current range permits in use, cumulative rate limits and timeouts.
+    pub fn metrics(&self) -> (usize, u64, u64) {
+        (
+            self.maximum
+                .saturating_sub(self.semaphore.available_permits()),
+            self.rate_limits.load(Ordering::Relaxed),
+            self.timeouts.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) async fn acquire(
@@ -140,6 +163,12 @@ impl GlobalFetchConcurrency {
         error: &Error,
         exponential_delay: Duration,
     ) -> Duration {
+        if error.is_rate_limited() {
+            self.rate_limits.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(error, Error::SourceTimeout { .. }) {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
         let retry_delay = error.retry_after().map_or_else(
             || {
                 if error.is_rate_limited() {
@@ -303,7 +332,10 @@ pub struct ExternalSstConfig {
 impl Default for BackfillConfig {
     fn default() -> Self {
         Self {
+            start_at_head: false,
             range_entries: 1_024,
+            commit_batch_entries: 16_384,
+            commit_batch_bytes: 16 * 1024 * 1024,
             max_in_flight_ranges: 16,
             global_fetch_concurrency: GlobalFetchConcurrency::new(128),
             max_attempts: 5,
@@ -317,6 +349,11 @@ impl Default for BackfillConfig {
 
 impl BackfillConfig {
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.commit_batch_entries == 0 || self.commit_batch_bytes == 0 {
+            return Err(Error::SourceProtocol(
+                "commit batch limits must be greater than zero".to_owned(),
+            ));
+        }
         if self.range_entries == 0 {
             return Err(Error::SourceProtocol(
                 "range_entries must be greater than zero".to_owned(),
@@ -351,6 +388,75 @@ impl BackfillConfig {
         }
         Ok(())
     }
+}
+
+/// The signed head stays fixed throughout bootstrap retries. Cancellation by
+/// the caller leaves either no anchor or one complete, durable anchor.
+pub(crate) async fn bootstrap_stream<F, Fut>(
+    index: &RocksIndex,
+    head: &VerifiedTreeHead,
+    config: &BackfillConfig,
+    mut fetch: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::merkle::MerkleFrontier>>,
+{
+    if !index.needs_stream_bootstrap(head.log_id)? {
+        return Ok(());
+    }
+    for attempt in 0..config.max_attempts {
+        let permit = config
+            .global_fetch_concurrency
+            .acquire(head.log_id, config.max_in_flight_ranges)
+            .await?;
+        let result = tokio::time::timeout(config.request_timeout, fetch())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::SourceTimeout {
+                    milliseconds: config.request_timeout.as_millis().min(u64::MAX as u128) as u64,
+                })
+            });
+        drop(permit);
+        match result {
+            Ok(frontier) => {
+                let index = index.clone();
+                let anchor = head.clone();
+                let initialized = tokio::task::spawn_blocking(move || {
+                    index.initialize_stream_at_head(&anchor, &frontier)
+                })
+                .await
+                .map_err(|error| Error::WorkerJoin(error.to_string()))??;
+                config.global_fetch_concurrency.record_success(head.log_id);
+                if initialized {
+                    eprintln!(
+                        "stream starts at head: log={} first_leaf={} (historical entries skipped)",
+                        head.log_id, head.tree_size
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) if attempt + 1 < config.max_attempts => {
+                let delay = config
+                    .retry_base_delay
+                    .saturating_mul(1_u32 << attempt.min(20));
+                let delay =
+                    config
+                        .global_fetch_concurrency
+                        .retry_delay_after(head.log_id, &error, delay);
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => {
+                return Err(Error::SourceExhausted {
+                    attempts: config.max_attempts,
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    Err(Error::SourceProtocol(
+        "bootstrap requires at least one attempt".to_owned(),
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -934,7 +1040,10 @@ mod tests {
         let (_directory, index) = database();
         let source = Arc::new(ReorderingSource::new(25, 2));
         let config = BackfillConfig {
+            start_at_head: false,
             range_entries: 5,
+            commit_batch_entries: 5,
+            commit_batch_bytes: 16 * 1024 * 1024,
             max_in_flight_ranges: 4,
             global_fetch_concurrency: GlobalFetchConcurrency::new(3),
             max_attempts: 2,
@@ -966,6 +1075,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bootstrap_failure_and_cancellation_leave_no_cursor_or_coverage() {
+        let (_directory, index) = database();
+        let head = ReorderingSource::new(2, 1).head();
+        let config = BackfillConfig {
+            max_attempts: 2,
+            retry_base_delay: Duration::from_millis(1),
+            ..BackfillConfig::default()
+        };
+        let attempts = AtomicUsize::new(0);
+        let error = bootstrap_stream(&index, &head, &config, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err(Error::Http("fixture unavailable".to_owned())) }
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::SourceExhausted { attempts: 2, .. }));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(index.needs_stream_bootstrap(head.log_id).unwrap());
+        assert_eq!(index.log_cursor(head.log_id).unwrap(), 0);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            bootstrap_stream(&index, &head, &config, std::future::pending),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(index.needs_stream_bootstrap(head.log_id).unwrap());
+        assert_eq!(config.global_fetch_concurrency.metrics().0, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn global_fetch_gate_is_shared_across_log_backfills() {
         let (_directory, index) = database();
@@ -983,7 +1122,10 @@ mod tests {
             Arc::clone(&activity),
         ));
         let config = BackfillConfig {
+            start_at_head: false,
             range_entries: 5,
+            commit_batch_entries: 5,
+            commit_batch_bytes: 16 * 1024 * 1024,
             max_in_flight_ranges: 4,
             global_fetch_concurrency: GlobalFetchConcurrency::new(2),
             max_attempts: 2,
@@ -1016,7 +1158,10 @@ mod tests {
         let (_directory, index) = database();
         let source = Arc::new(StalledFrontierSource::new(100));
         let config = BackfillConfig {
+            start_at_head: false,
             range_entries: 5,
+            commit_batch_entries: 5,
+            commit_batch_bytes: 16 * 1024 * 1024,
             max_in_flight_ranges: 4,
             global_fetch_concurrency: GlobalFetchConcurrency::new(4),
             max_attempts: 1,

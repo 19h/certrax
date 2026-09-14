@@ -202,9 +202,47 @@ download/index progress to stderr every five seconds. SIGINT/SIGTERM cancels
 head requests and range schedulers, preserves committed staging batches, and
 checks for shutdown between promotion batches so the next run can resume.
 
-A new log starts at leaf zero because root authentication requires the complete
-prefix or an equivalent authenticated frontier. Backfills can therefore be
-large; staging bounds RAM but temporarily duplicates the unpromoted disk data.
+By default, a new log starts at leaf zero. To follow only newly appended CT
+entries, use `--start-at-head` on `stream-registry`, `stream-rfc`, or
+`stream-static`. For example, from the repository directory:
+
+```sh
+./target/release/certrax --database ./certrax-live.db stream-registry \
+  --state usable --state qualified --api both --start-at-head \
+  --range-entries 4096 --in-flight-ranges 4 --global-in-flight-ranges 64 \
+  --request-timeout-ms 30000 --poll-ms 2000
+```
+
+**Use a new database to start fresh.** This flag initializes only logs without
+saved cursors, heads, frontiers, or staging. Existing logs always resume their
+saved work, even with the flag present; it never discards an ongoing backfill.
+Keep the same database on later runs so entries added during downtime are
+included. Newly discovered logs start at the head when this flag is present.
+Without it, newly discovered logs backfill from zero; already initialized logs
+continue from their saved position either way.
+
+Each log starts at its first successfully bootstrapped signed head, not at a
+shared wall-clock timestamp. RFC 6962 bootstrap fetches the last leaf and its
+inclusion proof. Static CT bootstrap reads the checkpoint's right-edge
+[hash tiles](https://c2sp.org/static-ct-api). Both reconstruct a compact Merkle
+frontier and verify it against the signed root before writing the starting
+cursor, signed head, frontier, and coverage offset atomically to the WAL with
+sync enabled (including under `--relaxed-durability`). Subsequent entries still
+undergo the normal root verification before indexing. This avoids the historical
+backfill without disabling authentication. A static data tile straddling the
+starting point may include older entries in its HTTP response; only entries at
+or after the starting point are staged and indexed.
+
+Progress `fetched`, `indexed`, and their targets exclude the skipped prefix;
+`skipped` reports its total size. `RocksIndex::ingestion_start(log_id)` exposes
+the persisted coverage offset, and `ingestion_progress` includes `start_leaf`.
+The database has no searchable certificates from before that offset unless they
+also appear in an ingested entry. CT entries include certificates, precertificates,
+and renewals; this is not a domain-registration feed. Readonly logs generally
+have no new entries, so the example omits them.
+
+Historical backfills can be large; staging bounds RAM but temporarily duplicates
+the unpromoted disk data.
 External SST mode additionally requires sort-run and generated-SST space. Query
 snapshots return `BulkPromotionInProgress` while cross-CF ingestion is active;
 this prevents partial visibility but makes the mode an offline promotion path.
@@ -213,6 +251,51 @@ ready and retain linear-scan correctness. `rebuild-validity-summaries` holds the
 writer, removes the ready marker, reconstructs bounded batches from authoritative
 suffix postings, and publishes the marker only after the final batch. A crash
 leaves partial summaries disabled and the command restarts reconstruction.
+
+For sustained mixed-log backfill, download range size and database batch size
+are independent. `--commit-batch-entries` (default 16,384) and
+`--commit-batch-mib` (default 16) control opportunistic coalescing of completed,
+contiguous responses. Coalescing never waits to fill a batch. A single fetched
+range can exceed either coalescing limit; the scheduling window still bounds
+retained leaves. Promotion uses the entry and encoded-byte caps, allowing at
+least one entry per batch. Static CT still reads its 256-entry tiles sequentially
+within a range, so excessively large ranges can hit the whole-range timeout.
+
+Unchanged, already anchored checkpoints perform no database writes. Staging
+uses a shared writer gate and per-log lock stripes; generation transitions and
+index mutations retain exclusive access. This permits hashing/serialization
+across logs and concurrent RocksDB writes, including RocksDB group commit when
+batches fit its group-size limit. Synchronous WAL writes remain the default.
+
+Storage controls are global options (accepted before or after the subcommand):
+
+| Option | Default | Purpose |
+|---|---:|---|
+| `--block-cache-mib` | 256 | Shared RocksDB block cache |
+| `--write-buffer-mib` | 512 | Approximate aggregate memtable budget |
+| `--staging-write-buffer-mib` | 256 | Each staging memtable, capped by aggregate budget |
+| `--staging-sst-mib` | 256 | Target staging SST size |
+| `--db-background-threads` | Available CPUs | Flush/compaction jobs |
+| `--db-max-open-files` | 256 | Table descriptor budget; sockets need additional descriptors |
+| `--relaxed-durability` | Off | Keep WAL, omit per-write sync; host crashes may lose recent progress |
+
+Staging tables use 64 KiB blocks with partitioned indexes, four write buffers,
+and larger SST targets. Other column-family layouts retain their existing
+options. Old staging files remain readable; new options take effect on newly
+written files. Promotion scans avoid filling the query block cache and use
+bounded readahead. Existing databases resume without a data migration.
+
+Progress reports include measured `fetched/s` and `indexed/s`, current range
+permit use, cumulative retried 429/timeouts, compaction debt, and RocksDB write
+backpressure. These fetched rates measure durable staging progress, not raw
+network reception. `db_limit_bps=0` means no RocksDB write delay is active;
+`db_stopped=true` means RocksDB is stopping writes. Failed streams report their
+error immediately, but remain in aggregate registry totals. `stats` additionally
+reports memtable and table-reader memory. It opens the database as a writer, so
+run it after stopping a stream using the same directory.
+
+See [THROUGHPUT.md](THROUGHPUT.md) for the measured bottlenecks, benchmark
+limitations, tuning sequence, and larger architectural changes.
 
 For a labeled smoke measurement on an empty database directory:
 
@@ -287,7 +370,7 @@ are explicit falsification cases.
 | A6 | The pinned Chrome v3 registry-signing key remains current; Apple registry authenticity is supplied by HTTPS because no detached signature is consumed. | Selection of trusted LogID/SPKI/endpoint tuples. | Mutate Chrome JSON/signature and require rejection; monitor the published key and exercise a controlled key-rotation update. Replace the Apple response under a controlled TLS trust anchor to test the stated boundary. |
 | A7 | Bounded scans can meet the deployment’s latency target with the working set/cache provisioned. | Millisecond queries at large cardinality. | Execute the scale-validation protocol above at target cardinality. The production suffix path is measured at 10⁹ actual postings: fresh-process/OS-warm p99 is 0.650 ms newest and 0.860 ms historical-valid, while maxima of 4.565 ms and 6.636 ms falsify a universal 1 ms bound. The 10⁹-complete-certificate result remains **unproven**. |
 | A8 | RocksDB LSM write/read amplification is acceptable for suffix expansion. | Billion-entry capacity and ingest throughput. | The structured single-domain 10⁹-posting suffix CF occupies 24,341,912,382 live SST bytes (24.341912382 B/posting); representative public-CT SAN distributions, concurrent writes, and compaction amplification remain to be measured. Compare an FST/posting-segment implementation if suffix expansion dominates. |
-| A9 | A full-prefix initial backfill is available for every selected log. | Construction of the first authenticated compact frontier. | Backfill each historical shard from zero; a pruned/unavailable prefix falsifies the assumption and requires importing a separately authenticated frontier. |
+| A9 | Historical ingestion requires an available full prefix; new-entry streaming requires a bootstrap proof/hash tiles for the selected signed head. | Construction of the first authenticated compact frontier. | Backfill from zero by default, or use `--start-at-head` on untracked logs to authenticate and persist a frontier without indexing the skipped prefix. Missing or invalid bootstrap evidence fails the stream without advancing its cursor. |
 | A10 | The database and bulk-work filesystems jointly have space for authenticated staging, one current merge generation, and generated SSTs, and the process can open at least 65 merge files plus RocksDB/network descriptors. | External-SST historical promotion. | Run with a constrained file-descriptor limit and near-full filesystems; the operation must fail before final visibility and resume from the durable `Building` phase after capacity is restored. |
 | A11 | The configured 1/32/1,024/32,768-day hierarchy is selective enough for the deployment's suffix/validity distribution. | Expiration-rejection latency and synopsis cardinality. | Measure bucket extrema and rejected postings on the target corpus. The daily-only 30-million run was falsified at p99 1.874 ms; the hierarchy reduced it to 16 µs. If extrema still straddle large rejection regions, introduce another versioned level geometry. |
 | A12 | Configured per-log and global range bounds fit deployment memory for the selected log count and response-size distribution. | Parallel backfill memory and request concurrency. | Block the first range while every later range completes. Tests prove that scheduling cannot pass `next_commit + c × b`; measure actual retained bytes because leaf payload sizes are variable and the asymptotic bound counts leaves. |

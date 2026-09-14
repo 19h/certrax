@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, ColumnFamilyDescriptor, DBWithThreadMode, Direction,
@@ -89,6 +89,10 @@ pub struct IndexConfig {
     /// leaves descriptors available for concurrent HTTP connections and
     /// compaction output even when a database contains many SSTs.
     pub max_open_files: i32,
+    /// Per-memtable staging budget; capped by the aggregate write-buffer budget.
+    pub staging_write_buffer_bytes: usize,
+    /// Target compressed staging SST size.
+    pub staging_target_file_bytes: u64,
 }
 
 impl Default for IndexConfig {
@@ -101,6 +105,8 @@ impl Default for IndexConfig {
                 parallelism.get().min(i32::MAX as usize) as i32
             }),
             max_open_files: 256,
+            staging_write_buffer_bytes: 256 * 1024 * 1024,
+            staging_target_file_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -121,6 +127,8 @@ pub struct ColumnFamilyMetrics {
     pub live_sst_bytes: u64,
     pub total_sst_bytes: u64,
     pub pending_compaction_bytes: u64,
+    pub memtable_bytes: u64,
+    pub table_reader_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -129,11 +137,16 @@ pub struct StorageMetrics {
     pub block_cache_capacity_bytes: u64,
     pub block_cache_usage_bytes: u64,
     pub block_cache_pinned_bytes: u64,
+    pub sequence_number: u64,
+    pub write_stopped: bool,
+    pub delayed_write_rate: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct LogIngestionProgress {
     pub log_id: LogId,
+    /// Entries before this offset were intentionally excluded from ingestion.
+    pub start_leaf: u64,
     pub durable_entries: u64,
     pub staged_entries: u64,
     pub target_entries: u64,
@@ -175,12 +188,14 @@ struct BulkPromotionState {
 }
 
 /// RocksDB allows fully parallel snapshot reads and background compaction. A
-/// short process-local mutex serializes cursor compare-and-batch commits; this
-/// is required because a plain WriteBatch is atomic but not conditional.
+/// process-local gate serializes index/cursor changes. Staging batches take
+/// shared access plus a per-log stripe, allowing concurrent durable writes
+/// without racing a generation change or a same-log compare-and-write.
 #[derive(Clone)]
 pub struct RocksIndex {
     db: Arc<DBWithThreadMode<MultiThreaded>>,
-    writer: Arc<Mutex<()>>,
+    writer: Arc<RwLock<()>>,
+    staging_writers: Arc<[Mutex<()>; 256]>,
     durable_writes: bool,
 }
 
@@ -198,7 +213,9 @@ impl RocksIndex {
 
         let cache = rocksdb::Cache::new_lru_cache(config.block_cache_bytes);
         let descriptors = ALL_CFS.iter().map(|name| {
-            let options = if *name == CF_NAME_EXACT || *name == CF_NAME_SUFFIX {
+            let options = if *name == CF_STAGED_ENTRY {
+                staging_options(cache.clone(), &config)
+            } else if *name == CF_NAME_EXACT || *name == CF_NAME_SUFFIX {
                 index_options(cache.clone())
             } else if *name == CF_NAME_SUFFIX_VALIDITY_HIERARCHY {
                 validity_summary_options(cache.clone())
@@ -212,7 +229,8 @@ impl RocksIndex {
             DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_options, path, descriptors)?;
         let index = Self {
             db: Arc::new(db),
-            writer: Arc::new(Mutex::new(())),
+            writer: Arc::new(RwLock::new(())),
+            staging_writers: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             durable_writes: config.durable_writes,
         };
         index.initialize_schema()?;
@@ -254,7 +272,7 @@ impl RocksIndex {
         validate_batch(log_id, expected_next_leaf, entries)?;
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let actual_cursor = self.log_cursor(log_id)?;
@@ -400,6 +418,64 @@ impl RocksIndex {
             .transpose()
     }
 
+    /// First leaf covered by ingestion. Legacy/full-history logs start at zero.
+    pub fn ingestion_start(&self, log_id: LogId) -> Result<u64> {
+        self.db
+            .get(stream_start_key(log_id))?
+            .map(|bytes| decode(CF_DEFAULT, &bytes))
+            .transpose()
+            .map(|start| start.unwrap_or(0))
+    }
+
+    pub(crate) fn needs_stream_bootstrap(&self, log_id: LogId) -> Result<bool> {
+        Ok(self.db.get(stream_start_key(log_id))?.is_none()
+            && self.log_cursor(log_id)? == 0
+            && self.verified_head(log_id)?.is_none()
+            && self.merkle_frontier(log_id)?.is_none()
+            && self.staging_state(log_id)?.is_none())
+    }
+
+    /// Atomically publish an authenticated starting point, with no historical
+    /// CT entries or name postings. Never replace existing ingestion state.
+    pub(crate) fn initialize_stream_at_head(
+        &self,
+        head: &VerifiedTreeHead,
+        frontier: &MerkleFrontier,
+    ) -> Result<bool> {
+        let _writer = self.writer.write().unwrap_or_else(|p| p.into_inner());
+        if !self.needs_stream_bootstrap(head.log_id)? {
+            return Ok(false);
+        }
+        if frontier.size() != head.tree_size || frontier.root()? != head.root_hash {
+            return Err(Error::SourceProtocol(
+                "stream bootstrap frontier does not match signed head".to_owned(),
+            ));
+        }
+        let mut batch = WriteBatch::default();
+        batch.put(stream_start_key(head.log_id), encode(&head.tree_size)?);
+        batch.put_cf(
+            &self.cf(CF_LOG_CURSOR)?,
+            head.log_id.as_bytes(),
+            head.tree_size.to_be_bytes(),
+        );
+        batch.put_cf(
+            &self.cf(CF_VERIFIED_HEAD)?,
+            head.log_id.as_bytes(),
+            encode(head)?,
+        );
+        batch.put_cf(
+            &self.cf(CF_MERKLE_FRONTIER)?,
+            head.log_id.as_bytes(),
+            encode(frontier)?,
+        );
+        // Even relaxed ingestion must not forget its start and skip ahead again
+        // after a host crash. The complete anchor is one synchronous WAL batch.
+        let mut options = WriteOptions::default();
+        options.set_sync(true);
+        self.db.write_opt(batch, &options)?;
+        Ok(true)
+    }
+
     /// Point-in-time progress for one log. Without an active staging
     /// generation, staged and target entries equal the durable cursor.
     pub fn ingestion_progress(&self, log_id: LogId) -> Result<LogIngestionProgress> {
@@ -407,6 +483,7 @@ impl RocksIndex {
         let staging = self.staging_state(log_id)?;
         Ok(LogIngestionProgress {
             log_id,
+            start_leaf: self.ingestion_start(log_id)?,
             durable_entries,
             staged_entries: staging
                 .as_ref()
@@ -422,7 +499,7 @@ impl RocksIndex {
     pub(crate) fn prepare_staging(&self, head: &VerifiedTreeHead) -> Result<StagingState> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = self.staging_state(head.log_id)? {
             if existing.target_head.tree_size == head.tree_size
@@ -486,6 +563,32 @@ impl RocksIndex {
         Ok(state)
     }
 
+    /// Repeated unchanged checkpoints must not create empty generations and
+    /// range tombstones. Check under the gate so staging/cursor reads agree.
+    pub(crate) fn is_head_current(&self, head: &VerifiedTreeHead) -> Result<bool> {
+        let _writer = self.writer.read().unwrap_or_else(|p| p.into_inner());
+        if self.staging_state(head.log_id)?.is_some()
+            || self.log_cursor(head.log_id)? != head.tree_size
+        {
+            return Ok(false);
+        }
+        let Some(previous) = self.verified_head(head.log_id)? else {
+            return Ok(false);
+        };
+        if previous.tree_size != head.tree_size {
+            return Ok(false);
+        }
+        if previous.root_hash != head.root_hash {
+            return Err(Error::TreeHeadConflict {
+                log_id: head.log_id,
+                tree_size: head.tree_size,
+            });
+        }
+        Ok(self.merkle_frontier(head.log_id)?.is_some_and(|frontier| {
+            frontier.size() == head.tree_size && frontier.root().ok() == Some(head.root_hash)
+        }))
+    }
+
     pub(crate) fn stage_log_batch(
         &self,
         log_id: LogId,
@@ -500,6 +603,12 @@ impl RocksIndex {
         }
         let _writer = self
             .writer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Different logs may enter RocksDB together, allowing WAL group commit.
+        // A stripe serializes compare-and-write for the same log. All generation
+        // changes and index commits retain the exclusive writer guard.
+        let _log_writer = self.staging_writers[usize::from(log_id.as_bytes()[0])]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut state = self.staging_state(log_id)?.ok_or_else(|| {
@@ -549,7 +658,7 @@ impl RocksIndex {
     pub(crate) fn verify_staging_root(&self, log_id: LogId) -> Result<StagingState> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut state = self.staging_state(log_id)?.ok_or_else(|| {
             Error::SourceProtocol(format!("log {log_id} has no active staging state"))
@@ -585,6 +694,16 @@ impl RocksIndex {
         start: u64,
         maximum: usize,
     ) -> Result<Vec<CtEntry>> {
+        self.staged_entries_bounded(log_id, start, maximum, usize::MAX)
+    }
+
+    pub(crate) fn staged_entries_bounded(
+        &self,
+        log_id: LogId,
+        start: u64,
+        maximum: usize,
+        maximum_bytes: usize,
+    ) -> Result<Vec<CtEntry>> {
         let state = self.staging_state(log_id)?.ok_or_else(|| {
             Error::SourceProtocol(format!("log {log_id} has no active staging state"))
         })?;
@@ -601,12 +720,24 @@ impl RocksIndex {
         let cf = self.cf(CF_STAGED_ENTRY)?;
         let seek = ct_entry_key(log_id, start);
         let mut entries = Vec::with_capacity(maximum);
-        for item in self
-            .db
-            .iterator_cf(&cf, IteratorMode::From(&seek, Direction::Forward))
+        let mut payload_bytes = 0_usize;
+        let mut read = ReadOptions::default();
+        read.fill_cache(false);
+        read.set_readahead_size(1024 * 1024);
+        let end = start
+            .saturating_add(maximum as u64)
+            .min(state.target_head.tree_size);
+        read.set_iterate_upper_bound(ct_entry_key(log_id, end));
+        for item in
+            self.db
+                .iterator_cf_opt(&cf, read, IteratorMode::From(&seek, Direction::Forward))
         {
             let (key, value) = item?;
             if !key.starts_with(log_id.as_bytes()) || entries.len() == maximum {
+                break;
+            }
+            // Always allow at least one entry, even when it exceeds the cap.
+            if !entries.is_empty() && payload_bytes.saturating_add(value.len()) > maximum_bytes {
                 break;
             }
             let entry: CtEntry = decode(CF_STAGED_ENTRY, value.as_ref())?;
@@ -618,6 +749,7 @@ impl RocksIndex {
                     actual: entry.leaf_index,
                 });
             }
+            payload_bytes = payload_bytes.saturating_add(value.len());
             entries.push(entry);
         }
         if entries.is_empty() {
@@ -656,7 +788,7 @@ impl RocksIndex {
 
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let durable_staging = self.staging_state(staging.target_head.log_id)?;
         if durable_staging.as_ref() != Some(staging) {
@@ -935,7 +1067,7 @@ impl RocksIndex {
     pub(crate) fn finish_staging(&self, log_id: LogId) -> Result<()> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = self.staging_state(log_id)?.ok_or_else(|| {
             Error::SourceProtocol(format!("log {log_id} has no active staging state"))
@@ -954,7 +1086,7 @@ impl RocksIndex {
     pub(crate) fn abort_staging(&self, log_id: LogId) -> Result<()> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = self.staging_state(log_id)? else {
             return Ok(());
@@ -1026,7 +1158,7 @@ impl RocksIndex {
         }
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(existing) = self.issuer_certificate(&fingerprint)? {
             if existing != der {
@@ -1049,7 +1181,7 @@ impl RocksIndex {
     pub fn persist_registry(&self, registry: &Registry) -> Result<usize> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.cf(CF_REGISTRY_SNAPSHOT)?;
         let authentication_cf = self.cf(CF_REGISTRY_AUTHENTICATION)?;
@@ -1159,6 +1291,8 @@ impl RocksIndex {
                     &cf,
                     properties::ESTIMATE_PENDING_COMPACTION_BYTES,
                 )?,
+                memtable_bytes: property(&cf, properties::SIZE_ALL_MEM_TABLES)?,
+                table_reader_bytes: property(&cf, properties::ESTIMATE_TABLE_READERS_MEM)?,
             });
         }
         let default_cf = self.cf(CF_DEFAULT)?;
@@ -1167,6 +1301,9 @@ impl RocksIndex {
             block_cache_capacity_bytes: property(&default_cf, properties::BLOCK_CACHE_CAPACITY)?,
             block_cache_usage_bytes: property(&default_cf, properties::BLOCK_CACHE_USAGE)?,
             block_cache_pinned_bytes: property(&default_cf, properties::BLOCK_CACHE_PINNED_USAGE)?,
+            sequence_number: self.db.latest_sequence_number(),
+            write_stopped: property(&default_cf, properties::IS_WRITE_STOPPED)? != 0,
+            delayed_write_rate: property(&default_cf, properties::ACTUAL_DELAYED_WRITE_RATE)?,
         })
     }
 
@@ -1176,7 +1313,7 @@ impl RocksIndex {
     pub fn flush_all(&self) -> Result<()> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut options = FlushOptions::default();
         options.set_wait(true);
@@ -1205,7 +1342,7 @@ impl RocksIndex {
         }
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut options = IngestExternalFileOptions::default();
         options.set_move_files(true);
@@ -1262,7 +1399,7 @@ impl RocksIndex {
     ) -> Result<()> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cf = self.cf(CF_CERTIFICATE_META)?;
         for chunk in metadata.chunks(10_000) {
@@ -1285,7 +1422,7 @@ impl RocksIndex {
     pub fn benchmark_disable_validity_summaries(&self) -> Result<()> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut batch = WriteBatch::default();
         let cf = self.cf(CF_DEFAULT)?;
@@ -1309,7 +1446,7 @@ impl RocksIndex {
     pub fn rebuild_validity_summaries(&self) -> Result<ValiditySummaryRebuildOutcome> {
         let _writer = self
             .writer
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let default_cf = self.cf(CF_DEFAULT)?;
         let summary_cf = self.cf(CF_NAME_SUFFIX_VALIDITY_HIERARCHY)?;
@@ -1885,6 +2022,30 @@ fn value_options(cache: rocksdb::Cache) -> Options {
     options
 }
 
+fn staging_options(cache: rocksdb::Cache, config: &IndexConfig) -> Options {
+    // Staging is scanned in log/leaf order and later deleted. Its multi-KiB
+    // values benefit from shared compression across entries and larger SSTs.
+    let mut block = BlockBasedOptions::default();
+    block.set_block_cache(&cache);
+    block.set_block_size(64 * 1024);
+    block.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+    block.set_cache_index_and_filter_blocks(true);
+    block.set_pin_top_level_index_and_filter(true);
+    let mut options = Options::default();
+    options.set_block_based_table_factory(&block);
+    options.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    options.set_level_compaction_dynamic_level_bytes(true);
+    options.set_write_buffer_size(
+        config
+            .staging_write_buffer_bytes
+            .min(config.write_buffer_bytes)
+            .max(1),
+    );
+    options.set_max_write_buffer_number(4);
+    options.set_target_file_size_base(config.staging_target_file_bytes);
+    options
+}
+
 fn validity_summary_options(cache: rocksdb::Cache) -> Options {
     let mut options = value_options(cache);
     options.set_merge_operator_associative("certrax-validity-summary-v1", merge_validity_summaries);
@@ -2045,6 +2206,12 @@ fn decode_index_tail(key: &[u8], prefix_len: usize) -> Result<(i64, i64, Certifi
     Ok((not_before, not_after, id))
 }
 
+fn stream_start_key(log_id: LogId) -> Vec<u8> {
+    let mut key = b"certrax/stream-start-v1/".to_vec();
+    key.extend_from_slice(log_id.as_bytes());
+    key
+}
+
 fn ct_entry_key(log_id: LogId, leaf_index: u64) -> [u8; 40] {
     let mut key = [0_u8; 40];
     key[..32].copy_from_slice(log_id.as_bytes());
@@ -2076,6 +2243,200 @@ mod tests {
 
     fn log(byte: u8) -> LogId {
         LogId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn stream_anchor_is_durable_excludes_history_and_never_replaces_saved_progress() {
+        let (directory, index) = database();
+        let id = log(201);
+        let mut frontier = MerkleFrontier::new();
+        for i in 0..17 {
+            frontier.append_leaf_input(&[i]).unwrap();
+        }
+        let head = VerifiedTreeHead {
+            log_id: id,
+            tree_size: 17,
+            root_hash: frontier.root().unwrap(),
+            signed_payload: b"verified".to_vec(),
+        };
+        let mut wrong = head.clone();
+        wrong.root_hash[0] ^= 1;
+        assert!(index.initialize_stream_at_head(&wrong, &frontier).is_err());
+        assert!(index.needs_stream_bootstrap(id).unwrap());
+        assert!(index.initialize_stream_at_head(&head, &frontier).unwrap());
+        assert_eq!(
+            index
+                .db
+                .iterator_cf(&index.cf(CF_CT_ENTRY).unwrap(), IteratorMode::Start)
+                .count(),
+            0
+        );
+        assert_eq!(
+            index
+                .db
+                .iterator_cf(&index.cf(CF_CERTIFICATE_META).unwrap(), IteratorMode::Start)
+                .count(),
+            0
+        );
+        assert_eq!(index.ingestion_start(id).unwrap(), 17);
+        assert!(!index.initialize_stream_at_head(&head, &frontier).unwrap());
+        drop(index);
+        let index = RocksIndex::open(directory.path(), IndexConfig::default()).unwrap();
+        assert!(!index.needs_stream_bootstrap(id).unwrap());
+        assert_eq!(index.log_cursor(id).unwrap(), 17);
+        assert_eq!(index.verified_head(id).unwrap(), Some(head.clone()));
+        assert_eq!(index.merkle_frontier(id).unwrap(), Some(frontier.clone()));
+        assert_eq!(index.ingestion_start(id).unwrap(), 17);
+        let next = entry(id, 17, 0, 0, 1, &["new.example"]);
+        frontier.append_leaf_input(&next.leaf_input).unwrap();
+        let grown = VerifiedTreeHead {
+            tree_size: 18,
+            root_hash: frontier.root().unwrap(),
+            ..head
+        };
+        index.prepare_staging(&grown).unwrap();
+        index
+            .stage_log_batch(id, 17, std::slice::from_ref(&next))
+            .unwrap();
+        assert!(!index.initialize_stream_at_head(&grown, &frontier).unwrap());
+        assert_eq!(index.log_cursor(id).unwrap(), 17);
+        assert_eq!(index.staging_state(id).unwrap().unwrap().next_staged, 18);
+
+        // Existing legacy staging at cursor zero must not be silently skipped.
+        let staged_id = log(202);
+        let staged_head = VerifiedTreeHead {
+            log_id: staged_id,
+            ..grown.clone()
+        };
+        index.prepare_staging(&staged_head).unwrap();
+        assert!(
+            !index
+                .initialize_stream_at_head(&staged_head, &frontier)
+                .unwrap()
+        );
+        assert_eq!(index.ingestion_start(staged_id).unwrap(), 0);
+        let committed_id = log(203);
+        let legacy = entry(committed_id, 0, 0, 0, 1, &[]);
+        index.commit_log_batch(committed_id, 0, &[legacy]).unwrap();
+        assert!(!index.needs_stream_bootstrap(committed_id).unwrap());
+
+        // Empty logs still need a durable marker: their future entries start at zero.
+        let empty_id = log(204);
+        let empty_head = VerifiedTreeHead {
+            log_id: empty_id,
+            tree_size: 0,
+            root_hash: crate::merkle::empty_root(),
+            signed_payload: vec![],
+        };
+        assert!(
+            index
+                .initialize_stream_at_head(&empty_head, &MerkleFrontier::new())
+                .unwrap()
+        );
+        drop(index);
+        let index = RocksIndex::open(directory.path(), IndexConfig::default()).unwrap();
+        assert!(!index.needs_stream_bootstrap(empty_id).unwrap());
+        assert_eq!(index.ingestion_start(empty_id).unwrap(), 0);
+    }
+
+    /// Isolated staging benchmark: includes hashing, serialization, WAL sync,
+    /// and concurrent log writers. Does not contact CT servers or index DER.
+    #[test]
+    #[ignore = "writes a temporary synthetic staging database; run with --nocapture"]
+    fn benchmark_concurrent_staging() {
+        let directory = tempfile::tempdir().unwrap();
+        let unique_payloads = std::env::var_os("CERTRAX_BENCH_UNIQUE_PAYLOADS").is_some();
+        fn fill_unique(payload: &mut [u8], log: u64, leaf: u64) {
+            let mut random = ((log + 1) << 32) | (leaf + 1);
+            for byte in &mut payload[..2048] {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                *byte = random as u8;
+            }
+        }
+        let logs = 16_u64;
+        let entries_per_log = 16_384_u64;
+        let batch_entries = 256_u64;
+        let index = RocksIndex::open(directory.path(), IndexConfig::default()).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(logs as usize));
+        let mut workers = Vec::new();
+        let started = std::time::Instant::now();
+        for number in 0..logs {
+            let index = index.clone();
+            let barrier = barrier.clone();
+            workers.push(thread::spawn(move || {
+                let log_id = log(number as u8);
+                // Partly shared payloads approximate compressible CT chains;
+                // this is not a representative public-certificate corpus.
+                let mut payload = vec![0_u8; 4096];
+                let mut random = number + 1;
+                for byte in &mut payload[..2048] {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    *byte = random as u8;
+                }
+                let mut entries: Vec<_> = (0..batch_entries)
+                    .map(|i| {
+                        let mut entry = entry(log_id, i, 1, 0, 1, &[]);
+                        entry.leaf_input = payload.clone();
+                        entry.certificate = None;
+                        entry
+                    })
+                    .collect();
+                let mut frontier = MerkleFrontier::new();
+                for leaf in 0..entries_per_log {
+                    if unique_payloads {
+                        fill_unique(&mut payload, number, leaf);
+                    }
+                    frontier.append_leaf_input(&payload).unwrap();
+                }
+                let head = VerifiedTreeHead {
+                    log_id,
+                    tree_size: entries_per_log,
+                    root_hash: frontier.root().unwrap(),
+                    signed_payload: Vec::new(),
+                };
+                index.prepare_staging(&head).unwrap();
+                barrier.wait();
+                let ingest_started = std::time::Instant::now();
+                for start in (0..entries_per_log).step_by(batch_entries as usize) {
+                    for (offset, entry) in entries.iter_mut().enumerate() {
+                        entry.leaf_index = start + offset as u64;
+                        if unique_payloads {
+                            fill_unique(&mut entry.leaf_input, number, entry.leaf_index);
+                        }
+                    }
+                    index.stage_log_batch(log_id, start, &entries).unwrap();
+                }
+                let elapsed = ingest_started.elapsed();
+                index.verify_staging_root(log_id).unwrap();
+                elapsed
+            }));
+        }
+        let ingest_seconds = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap().as_secs_f64())
+            .fold(0.0_f64, f64::max);
+        index.flush_all().unwrap();
+        eprintln!(
+            "staging_benchmark entries={} unique_payloads={unique_payloads} sync=true logs={logs} batch_entries={batch_entries} ingest_seconds={ingest_seconds:.3} entries_per_second={:.0} elapsed_with_setup_and_flush={:.3}",
+            logs * entries_per_log,
+            (logs * entries_per_log) as f64 / ingest_seconds,
+            started.elapsed().as_secs_f64()
+        );
+        eprintln!(
+            "storage={}",
+            serde_json::to_string(&index.storage_metrics().unwrap()).unwrap()
+        );
+        drop(index);
+        let reopened = RocksIndex::open(directory.path(), IndexConfig::default()).unwrap();
+        for number in 0..logs {
+            let state = reopened.staging_state(log(number as u8)).unwrap().unwrap();
+            assert_eq!(state.next_staged, entries_per_log);
+            assert!(state.root_verified);
+        }
     }
 
     fn entry(
@@ -2117,6 +2478,53 @@ mod tests {
         )
         .unwrap();
         (directory, index)
+    }
+
+    #[test]
+    fn concurrent_staging_same_log_compares_cursor_atomically() {
+        let (_directory, index) = database();
+        let log_id = log(42);
+        let entries = vec![entry(log_id, 0, 1, 0, 1, &[])];
+        let mut frontier = MerkleFrontier::new();
+        frontier.append_leaf_input(&entries[0].leaf_input).unwrap();
+        let head = VerifiedTreeHead {
+            log_id,
+            tree_size: 1,
+            root_hash: frontier.root().unwrap(),
+            signed_payload: vec![],
+        };
+        index.prepare_staging(&head).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let index = index.clone();
+                let entries = entries.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    index.stage_log_batch(log_id, 0, &entries)
+                })
+            })
+            .collect();
+        let mut committed = 0;
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(_) => committed += 1,
+                Err(Error::CursorConflict {
+                    expected: 0,
+                    actual: 1,
+                    ..
+                }) => {}
+                other => panic!("unexpected concurrent stage result: {other:?}"),
+            }
+        }
+        assert_eq!(committed, 1);
+        let state = index.verify_staging_root(log_id).unwrap();
+        assert_eq!(state.frontier, frontier);
+        assert_eq!(
+            index.staged_entries_bounded(log_id, 0, 16, 1).unwrap(),
+            entries
+        );
     }
 
     #[test]

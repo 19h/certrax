@@ -70,6 +70,39 @@ impl MerkleFrontier {
         Ok(Self { size, levels })
     }
 
+    /// The rightmost leaf's inclusion path is exactly the occupied subtrees
+    /// of the preceding prefix, in increasing height order.
+    pub fn from_last_leaf_proof(
+        size: u64,
+        leaf_hash: Hash32,
+        proof: &[Hash32],
+        root: &Hash32,
+    ) -> Result<Self> {
+        if size == 0 || proof.len() != (size - 1).count_ones() as usize {
+            return Err(Error::SourceProtocol(
+                "invalid rightmost leaf proof length".to_owned(),
+            ));
+        }
+        let mut nodes = proof.iter();
+        let levels = (0..64)
+            .map(|level| {
+                if (size - 1) & (1_u64 << level) != 0 {
+                    nodes.next().copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut frontier = Self::from_parts(size - 1, levels)?;
+        frontier.append_leaf_hash(leaf_hash)?;
+        if frontier.root()? != *root {
+            return Err(Error::SourceProtocol(
+                "bootstrap frontier does not match signed root".to_owned(),
+            ));
+        }
+        Ok(frontier)
+    }
+
     #[inline]
     pub const fn size(&self) -> u64 {
         self.size
@@ -307,6 +340,76 @@ mod tests {
             let mut proof = inclusion_proof(index - split, &leaves[split..]);
             proof.push(tree_hash(&leaves[..split]));
             proof
+        }
+    }
+
+    #[test]
+    fn bootstrap_rightmost_proof_matches_prefix_and_future_appends() {
+        let leaves: Vec<_> = (0_u64..1025).map(|n| hash_leaf(&n.to_be_bytes())).collect();
+        for size in 1..leaves.len() {
+            let root = tree_hash(&leaves[..size]);
+            let proof = inclusion_proof(size - 1, &leaves[..size]);
+            let mut frontier =
+                MerkleFrontier::from_last_leaf_proof(size as u64, leaves[size - 1], &proof, &root)
+                    .unwrap();
+            frontier.append_leaf_hash(leaves[size]).unwrap();
+            assert_eq!(frontier.root().unwrap(), tree_hash(&leaves[..=size]));
+            assert!(
+                MerkleFrontier::from_last_leaf_proof(
+                    size as u64,
+                    hash_leaf(b"wrong"),
+                    &proof,
+                    &root
+                )
+                .is_err()
+            );
+            let mut extra = proof.clone();
+            extra.push(root);
+            assert!(
+                MerkleFrontier::from_last_leaf_proof(size as u64, leaves[size - 1], &extra, &root)
+                    .is_err()
+            );
+            if !proof.is_empty() {
+                assert!(
+                    MerkleFrontier::from_last_leaf_proof(
+                        size as u64,
+                        leaves[size - 1],
+                        &proof[1..],
+                        &root
+                    )
+                    .is_err()
+                );
+                let mut bad = proof;
+                bad[0][0] ^= 1;
+                assert!(
+                    MerkleFrontier::from_last_leaf_proof(
+                        size as u64,
+                        leaves[size - 1],
+                        &bad,
+                        &root
+                    )
+                    .is_err()
+                );
+            }
+        }
+        assert!(MerkleFrontier::from_last_leaf_proof(0, leaves[0], &[], &empty_root()).is_err());
+        // Exercise 64-bit size arithmetic without allocating enormous trees.
+        for size in [1_u64 << 63, u64::MAX] {
+            let prefix = size - 1;
+            let levels: Vec<_> = (0..64)
+                .map(|level| (prefix & (1 << level) != 0).then_some(hash_leaf(&[level as u8])))
+                .collect();
+            let proof: Vec<_> = levels.iter().flatten().copied().collect();
+            let mut expected = MerkleFrontier::from_parts(prefix, levels).unwrap();
+            expected.append_leaf_hash(leaves[0]).unwrap();
+            let actual = MerkleFrontier::from_last_leaf_proof(
+                size,
+                leaves[0],
+                &proof,
+                &expected.root().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
         }
     }
 

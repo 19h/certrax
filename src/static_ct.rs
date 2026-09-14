@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::error::{Error, Result};
 use crate::http::get_limited;
-use crate::merkle::{Hash32, empty_root};
+use crate::merkle::{Hash32, MerkleFrontier, empty_root};
 use crate::model::{CtEntry, EntryType, LogId, VerifiedTreeHead};
 use crate::registry::LogDescriptor;
 use crate::rfc6962::{
@@ -208,6 +208,73 @@ impl StaticCtClient {
         Ok(actual_width)
     }
 
+    /// Reconstruct the compact prefix from the right edge of the hash tiles.
+    /// Only checkpoint-required partial tiles (or full replacements) are read.
+    pub async fn bootstrap_frontier(&self, head: &VerifiedTreeHead) -> Result<MerkleFrontier> {
+        if head.log_id != self.log_id {
+            return Err(Error::MixedLogHead {
+                expected: self.log_id,
+                actual: head.log_id,
+            });
+        }
+        // Static CT defines tile levels 0 through 5.
+        if head.tree_size >= (1_u64 << 48) {
+            return Err(Error::SourceProtocol(
+                "static tree exceeds supported tile levels".to_owned(),
+            ));
+        }
+        let mut levels = vec![None; 48];
+        for tile_level in 0..6 {
+            let count = head.tree_size >> (8 * tile_level);
+            let width = (count % TILE_WIDTH) as usize;
+            if width == 0 {
+                continue;
+            }
+            let path = format!("tile/{tile_level}/{}", tile_index_path(count / TILE_WIDTH));
+            let partial = self.endpoint(&format!("{path}.p/{width}"))?;
+            let (body, expected_width) = match get_limited(&self.http, partial, 8192).await {
+                Ok(body) => (body, width),
+                Err(error) if error.http_status() == Some(404) => (
+                    get_limited(&self.http, self.endpoint(&path)?, 8192).await?,
+                    256,
+                ),
+                Err(error) => return Err(error),
+            };
+            if body.len() != expected_width * 32 {
+                return Err(Error::SourceProtocol(format!(
+                    "hash tile {path} has invalid length {}",
+                    body.len()
+                )));
+            }
+            let hashes: Vec<Hash32> = body[..width * 32]
+                .chunks_exact(32)
+                .map(|chunk| chunk.try_into().expect("32-byte hash"))
+                .collect();
+            // A partial tile's binary decomposition supplies the occupied
+            // frontier levels within this eight-level band.
+            let mut offset = 0;
+            for bit in (0..8).rev() {
+                if width & (1 << bit) == 0 {
+                    continue;
+                }
+                let end = offset + (1 << bit);
+                let mut subtree = MerkleFrontier::new();
+                for hash in &hashes[offset..end] {
+                    subtree.append_leaf_hash(*hash)?;
+                }
+                levels[tile_level * 8 + bit] = Some(subtree.root()?);
+                offset = end;
+            }
+        }
+        let frontier = MerkleFrontier::from_parts(head.tree_size, levels)?;
+        if frontier.root()? != head.root_hash {
+            return Err(Error::SourceProtocol(
+                "bootstrap hash tiles do not match signed root".to_owned(),
+            ));
+        }
+        Ok(frontier)
+    }
+
     async fn issuer(&self, fingerprint: [u8; 32]) -> Result<Vec<u8>> {
         let _permit = Arc::clone(&self.issuer_parallelism)
             .acquire_owned()
@@ -281,7 +348,11 @@ impl StagedEntrySource for StaticCtClient {
                     tile.len()
                 )));
             }
-            output.extend(tile[local_start..local_end].iter().cloned());
+            output.extend(
+                tile.into_iter()
+                    .skip(local_start)
+                    .take(local_end - local_start),
+            );
         }
         Ok(output)
     }
@@ -373,6 +444,12 @@ pub async fn stream_static_ct(
             () = wait_for_shutdown(&mut shutdown) => return Ok(()),
             result = client.signed_checkpoint(previous.as_ref()) => result?,
         };
+        if config.start_at_head {
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                result = crate::stream::bootstrap_stream(&index, &checkpoint, &config, || client.bootstrap_frontier(&checkpoint)) => { result?; }
+            }
+        }
         match backfill_static_ct_with_shutdown(
             Arc::clone(&client),
             index.clone(),
@@ -787,6 +864,291 @@ mod tests {
         leaf.extend_from_slice(&extensions);
         leaf.extend_from_slice(&0_u16.to_be_bytes());
         leaf
+    }
+
+    #[tokio::test]
+    async fn bootstrap_hash_tiles_cover_boundaries_fallback_and_reject_corruption() {
+        use crate::test_support::{HttpFixture, signing_key};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_, spki, log_id) = signing_key();
+        let hashes: Vec<_> = (0_u64..131072)
+            .map(|i| crate::merkle::hash_leaf(&i.to_be_bytes()))
+            .collect();
+        let mut tree_levels = vec![hashes.clone()];
+        for level in 1..3 {
+            let upper = tree_levels[level - 1]
+                .chunks_exact(256)
+                .map(|chunk| {
+                    let mut f = MerkleFrontier::new();
+                    for h in chunk {
+                        f.append_leaf_hash(*h).unwrap();
+                    }
+                    f.root().unwrap()
+                })
+                .collect();
+            tree_levels.push(upper);
+        }
+        let mode = Arc::new(AtomicUsize::new(0));
+        let serving = mode.clone();
+        let fixture = HttpFixture::new(move |path| {
+            let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+            assert_eq!(parts[0], "tile");
+            let level: usize = parts[1].parse().unwrap();
+            let partial = path.contains(".p/");
+            let mut tile = 0_usize;
+            let last = if partial {
+                parts.len() - 1
+            } else {
+                parts.len()
+            };
+            for part in &parts[2..last] {
+                tile = tile * 1000
+                    + part
+                        .trim_start_matches('x')
+                        .trim_end_matches(".p")
+                        .parse::<usize>()
+                        .unwrap();
+            }
+            let width = if partial {
+                parts.last().unwrap().parse().unwrap()
+            } else {
+                256
+            };
+            let mode = serving.load(Ordering::SeqCst);
+            if partial && mode == 1 {
+                return (404, Vec::new());
+            }
+            let mut body: Vec<u8> = tree_levels[level][tile * 256..tile * 256 + width]
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            if mode == 2 {
+                body[0] ^= 1;
+            }
+            if mode == 3 {
+                body.pop();
+            }
+            if mode == 4 {
+                body.extend_from_slice(&[0; 32]);
+            }
+            (200, body)
+        });
+        let client = StaticCtClient::new(
+            reqwest::Client::new(),
+            log_id,
+            spki,
+            fixture.url.clone(),
+            Url::parse("https://ct.example/test/").unwrap(),
+        )
+        .unwrap();
+        for size in [
+            0, 1, 2, 7, 255, 256, 257, 511, 512, 65535, 65536, 65537, 70000,
+        ] {
+            let mut expected = MerkleFrontier::new();
+            for hash in &hashes[..size] {
+                expected.append_leaf_hash(*hash).unwrap();
+            }
+            let head = VerifiedTreeHead {
+                log_id,
+                tree_size: size as u64,
+                root_hash: expected.root().unwrap(),
+                signed_payload: vec![],
+            };
+            let mut actual = client.bootstrap_frontier(&head).await.unwrap();
+            actual.append_leaf_hash(hashes[size]).unwrap();
+            expected.append_leaf_hash(hashes[size]).unwrap();
+            assert_eq!(
+                actual.root().unwrap(),
+                expected.root().unwrap(),
+                "size {size}"
+            );
+        }
+        let mut expected = MerkleFrontier::new();
+        for hash in &hashes[..257] {
+            expected.append_leaf_hash(*hash).unwrap();
+        }
+        let head = VerifiedTreeHead {
+            log_id,
+            tree_size: 257,
+            root_hash: expected.root().unwrap(),
+            signed_payload: vec![],
+        };
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .bootstrap_frontier(&head)
+                .await
+                .unwrap()
+                .root()
+                .unwrap(),
+            head.root_hash
+        );
+        for invalid in [2, 3, 4] {
+            mode.store(invalid, Ordering::SeqCst);
+            assert!(client.bootstrap_frontier(&head).await.is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn static_stream_starts_at_checkpoint_and_indexes_only_appended_tile_entries() {
+        use crate::test_support::{HttpFixture, sign_head, signing_key};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let (key, spki, log_id) = signing_key();
+        let origin = "ct.example/test";
+        let tile: Vec<_> = (0..4).flat_map(invalid_x509_tile_leaf).collect();
+        let entries = parse_data_tile(log_id, 0, 4, &tile).unwrap();
+        let hashes: Vec<_> = entries
+            .iter()
+            .map(|e| crate::merkle::hash_leaf(&e.leaf_input))
+            .collect();
+        let checkpoints: Vec<_> = [2_u64, 4]
+            .into_iter()
+            .map(|size| {
+                let mut f = MerkleFrontier::new();
+                for hash in &hashes[..size as usize] {
+                    f.append_leaf_hash(*hash).unwrap();
+                }
+                let root = f.root().unwrap();
+                let (timestamp, signature) = sign_head(&key, size, &root);
+                let mut signed = checkpoint_key_id(origin, log_id).to_vec();
+                signed.extend_from_slice(&timestamp.to_be_bytes());
+                signed.extend_from_slice(&signature);
+                let b64 = base64::engine::general_purpose::STANDARD;
+                format!(
+                    "{origin}\n{size}\n{}\n\n— {origin} {}\n",
+                    b64.encode(root),
+                    b64.encode(signed)
+                )
+                .into_bytes()
+            })
+            .collect();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let serving = phase.clone();
+        let fixture = HttpFixture::new(move |path| match path {
+            "/checkpoint" => (200, checkpoints[serving.load(Ordering::SeqCst)].clone()),
+            "/tile/0/000.p/2" => (200, hashes[..2].iter().flatten().copied().collect()),
+            "/tile/data/000.p/4" => {
+                assert_eq!(serving.load(Ordering::SeqCst), 1);
+                (200, tile.clone())
+            }
+            _ => panic!("unexpected request {path}"),
+        });
+        let client = Arc::new(
+            StaticCtClient::new(
+                reqwest::Client::new(),
+                log_id,
+                spki,
+                fixture.url.clone(),
+                Url::parse("https://ct.example/test/").unwrap(),
+            )
+            .unwrap(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::IndexConfig {
+            block_cache_bytes: 8 * 1024 * 1024,
+            write_buffer_bytes: 16 * 1024 * 1024,
+            background_threads: 2,
+            ..crate::IndexConfig::default()
+        };
+        let mut index = RocksIndex::open(directory.path(), storage.clone()).unwrap();
+        let config = BackfillConfig {
+            start_at_head: true,
+            poll_interval: Duration::from_millis(10),
+            ..BackfillConfig::default()
+        };
+        for target in [2, 4] {
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(stream_static_ct(
+                client.clone(),
+                index.clone(),
+                config.clone(),
+                rx,
+            ));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while index.log_cursor(log_id).unwrap() != target {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tx.send(true).unwrap();
+            task.await.unwrap().unwrap();
+            assert_eq!(index.ingestion_start(log_id).unwrap(), 2);
+            assert_eq!(
+                index.ingestion_progress(log_id).unwrap().durable_entries - 2,
+                target - 2
+            );
+            drop(index);
+            index = RocksIndex::open(directory.path(), storage.clone()).unwrap();
+            phase.store(1, Ordering::SeqCst);
+        }
+        assert_eq!(
+            fixture
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_str() == "/tile/0/000.p/2")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_large_static_trees_uses_all_supported_tile_levels() {
+        use crate::test_support::{HttpFixture, signing_key};
+        let (_, spki, log_id) = signing_key();
+        // A tree of identical leaves has a known complete-subtree hash at
+        // every height, so enormous tree sizes need no enormous fixture.
+        let mut roots = vec![crate::merkle::hash_leaf(b"same leaf")];
+        for height in 1..48 {
+            roots.push(crate::merkle::hash_children(
+                &roots[height - 1],
+                &roots[height - 1],
+            ));
+        }
+        let serving_roots = roots.clone();
+        let fixture = HttpFixture::new(move |path| {
+            let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+            let level: usize = parts[1].parse().unwrap();
+            let width: usize = parts.last().unwrap().parse().unwrap();
+            assert!(level <= 5 && (1..256).contains(&width));
+            (200, serving_roots[level * 8].repeat(width))
+        });
+        let client = StaticCtClient::new(
+            reqwest::Client::new(),
+            log_id,
+            spki,
+            fixture.url.clone(),
+            Url::parse("https://ct.example/test/").unwrap(),
+        )
+        .unwrap();
+        for size in [(1_u64 << 32) + 1, (1_u64 << 40) - 1, (1_u64 << 48) - 1] {
+            let levels = roots
+                .iter()
+                .enumerate()
+                .map(|(height, hash)| (size & (1 << height) != 0).then_some(*hash))
+                .collect();
+            let expected = MerkleFrontier::from_parts(size, levels).unwrap();
+            let head = VerifiedTreeHead {
+                log_id,
+                tree_size: size,
+                root_hash: expected.root().unwrap(),
+                signed_payload: vec![],
+            };
+            let actual = client.bootstrap_frontier(&head).await.unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            fixture
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.starts_with("/tile/5/"))
+        );
     }
 
     #[test]

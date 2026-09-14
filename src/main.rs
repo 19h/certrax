@@ -23,8 +23,71 @@ struct Cli {
     #[arg(long, env = "CERTRAX_DB", default_value = "./certrax.db")]
     database: PathBuf,
 
+    #[command(flatten)]
+    storage: StorageArguments,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, clap::Args)]
+struct StorageArguments {
+    /// Shared RocksDB block cache in MiB.
+    #[arg(long, global = true, default_value_t = 256)]
+    block_cache_mib: usize,
+    /// Approximate aggregate RocksDB write-buffer budget in MiB.
+    #[arg(long, global = true, default_value_t = 512)]
+    write_buffer_mib: usize,
+    /// Per-memtable staging buffer in MiB, capped by the aggregate budget.
+    #[arg(long, global = true, default_value_t = 256)]
+    staging_write_buffer_mib: usize,
+    /// Target staging SST size in MiB.
+    #[arg(long, global = true, default_value_t = 256)]
+    staging_sst_mib: u64,
+    /// RocksDB background jobs; defaults to the available CPU count.
+    #[arg(long, global = true)]
+    db_background_threads: Option<i32>,
+    /// RocksDB table-file descriptor limit; leave room for sockets and compaction.
+    #[arg(long, global = true, default_value_t = 256)]
+    db_max_open_files: i32,
+    /// Keep the WAL but omit per-write fsync. A host crash can lose recent progress.
+    #[arg(long, global = true)]
+    relaxed_durability: bool,
+}
+
+impl StorageArguments {
+    fn index_config(&self) -> certrax::Result<IndexConfig> {
+        let mib = |value: usize| {
+            value
+                .checked_mul(1024 * 1024)
+                .filter(|bytes| *bytes > 0)
+                .ok_or_else(|| {
+                    certrax::Error::SourceProtocol(
+                        "storage sizes must be positive and fit in memory address space".to_owned(),
+                    )
+                })
+        };
+        let defaults = IndexConfig::default();
+        let background_threads = self
+            .db_background_threads
+            .unwrap_or(defaults.background_threads);
+        if background_threads <= 0 || self.db_max_open_files <= 0 || self.staging_sst_mib == 0 {
+            return Err(certrax::Error::SourceProtocol(
+                "database thread, file, and SST limits must be positive".to_owned(),
+            ));
+        }
+        Ok(IndexConfig {
+            block_cache_bytes: mib(self.block_cache_mib)?,
+            write_buffer_bytes: mib(self.write_buffer_mib)?,
+            staging_write_buffer_bytes: mib(self.staging_write_buffer_mib)?,
+            staging_target_file_bytes: self.staging_sst_mib.checked_mul(1024 * 1024).ok_or_else(
+                || certrax::Error::SourceProtocol("staging SST size overflow".to_owned()),
+            )?,
+            background_threads,
+            max_open_files: self.db_max_open_files,
+            durable_writes: !self.relaxed_durability,
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -71,6 +134,9 @@ enum Command {
     },
     /// Continuously stream selected static/tiled CT logs until SIGINT/SIGTERM.
     StreamStatic {
+        /// Start untracked logs at their current signed head; saved logs always resume.
+        #[arg(long)]
+        start_at_head: bool,
         #[arg(long = "log-id", required = true)]
         log_ids: Vec<String>,
         #[command(flatten)]
@@ -78,6 +144,9 @@ enum Command {
     },
     /// Continuously stream selected RFC 6962 logs until SIGINT/SIGTERM.
     StreamRfc {
+        /// Start untracked logs at their current signed head; saved logs always resume.
+        #[arg(long)]
+        start_at_head: bool,
         /// Repeat for each hex/base64 LogID. At least one is required.
         #[arg(long = "log-id", required = true)]
         log_ids: Vec<String>,
@@ -86,6 +155,9 @@ enum Command {
     },
     /// Stream a registry-filtered mixed set of RFC 6962 and static CT logs.
     StreamRegistry {
+        /// Start untracked logs at their current signed head; saved logs always resume.
+        #[arg(long)]
+        start_at_head: bool,
         /// Repeat to select registry states, for example usable or qualified.
         #[arg(long = "state", required = true)]
         states: Vec<String>,
@@ -150,6 +222,12 @@ enum ProgramSelection {
 struct BackfillArguments {
     #[arg(long, default_value_t = 1_024)]
     range_entries: u64,
+    /// Entry cap for coalesced staging writes and index promotion batches.
+    #[arg(long, default_value_t = 16_384)]
+    commit_batch_entries: usize,
+    /// Approximate staging coalescing payload cap in MiB; one HTTP range may exceed it.
+    #[arg(long, default_value_t = 16)]
+    commit_batch_mib: usize,
     #[arg(long, default_value_t = 16)]
     in_flight_ranges: usize,
     /// Aggregate range-fetch ceiling shared by all selected log workers.
@@ -189,7 +267,10 @@ impl From<BackfillArguments> for BackfillConfig {
                     })
                 });
         Self {
+            start_at_head: false,
             range_entries: arguments.range_entries,
+            commit_batch_entries: arguments.commit_batch_entries,
+            commit_batch_bytes: arguments.commit_batch_mib.saturating_mul(1024 * 1024),
             max_in_flight_ranges: arguments.in_flight_ranges,
             global_fetch_concurrency: certrax::GlobalFetchConcurrency::new(
                 arguments.global_in_flight_ranges,
@@ -200,6 +281,13 @@ impl From<BackfillArguments> for BackfillConfig {
             poll_interval: Duration::from_millis(arguments.poll_ms),
             promotion,
         }
+    }
+}
+
+fn streaming_config(arguments: BackfillArguments, start_at_head: bool) -> BackfillConfig {
+    BackfillConfig {
+        start_at_head,
+        ..BackfillConfig::from(arguments)
     }
 }
 
@@ -228,9 +316,10 @@ const STREAM_PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let index_config = cli.storage.index_config()?;
     match cli.command {
         Command::Init => {
-            RocksIndex::open(&cli.database, IndexConfig::default())?;
+            RocksIndex::open(&cli.database, index_config.clone())?;
             println!("initialized {}", cli.database.display());
         }
         Command::Registry => {
@@ -281,7 +370,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Stats => {
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -291,12 +380,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::RebuildValiditySummaries => {
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             let outcome = index.rebuild_validity_summaries()?;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Command::BackfillRfc { log_id, backfill } => {
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
             let client = rfc_client(&registry, parse_log_id(&log_id)?)?;
@@ -370,7 +459,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::BackfillStatic { log_id, backfill } => {
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
             let client = static_client(&registry, parse_log_id(&log_id)?)?;
@@ -411,9 +500,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
         }
-        Command::StreamStatic { log_ids, backfill } => {
+        Command::StreamStatic {
+            log_ids,
+            backfill,
+            start_at_head,
+        } => {
             eprintln!("opening database {}", cli.database.display());
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
@@ -426,11 +519,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shared_http.clone(),
                 )?);
             }
-            run_static_streams(clients, index, BackfillConfig::from(backfill)).await?;
+            run_static_streams(clients, index, streaming_config(backfill, start_at_head)).await?;
         }
-        Command::StreamRfc { log_ids, backfill } => {
+        Command::StreamRfc {
+            log_ids,
+            backfill,
+            start_at_head,
+        } => {
             eprintln!("opening database {}", cli.database.display());
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
@@ -443,9 +540,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shared_http.clone(),
                 )?);
             }
-            run_rfc_streams(clients, index, BackfillConfig::from(backfill)).await?;
+            run_rfc_streams(clients, index, streaming_config(backfill, start_at_head)).await?;
         }
         Command::StreamRegistry {
+            start_at_head,
             states,
             api,
             programs,
@@ -463,7 +561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             eprintln!("opening database {}", cli.database.display());
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             eprintln!("fetching browser log registries");
             let registry = fetch_registry().await?;
             index.persist_registry(&registry)?;
@@ -568,7 +666,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rfc_clients,
                 static_clients,
                 index,
-                BackfillConfig::from(backfill),
+                streaming_config(backfill, start_at_head),
             )
             .await?;
         }
@@ -584,7 +682,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             expires_before_ms,
             valid_at_ms,
         } => {
-            let index = RocksIndex::open(&cli.database, IndexConfig::default())?;
+            let index = RocksIndex::open(&cli.database, index_config.clone())?;
             let mut query = Query::new(NamePattern::parse(&pattern)?);
             query.limit = limit;
             query.scan_budget = scan_budget.unwrap_or_else(|| limit.saturating_mul(16));
@@ -690,6 +788,7 @@ fn spawn_stream_progress_reporter(
     log_ids: Vec<LogId>,
     rfc_streams: usize,
     static_streams: usize,
+    fetch_gate: certrax::GlobalFetchConcurrency,
     mut shutdown: watch::Receiver<bool>,
 ) {
     eprintln!(
@@ -700,6 +799,7 @@ fn spawn_stream_progress_reporter(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(STREAM_PROGRESS_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = None;
         loop {
             if *shutdown.borrow() {
                 return;
@@ -714,13 +814,16 @@ fn spawn_stream_progress_reporter(
                     let index = index.clone();
                     let ids = log_ids.clone();
                     let snapshot = tokio::task::spawn_blocking(move || {
-                        ids.into_iter()
+                        let progress = ids.into_iter()
                             .map(|log_id| index.ingestion_progress(log_id))
-                            .collect::<certrax::Result<Vec<_>>>()
+                            .collect::<certrax::Result<Vec<_>>>()?;
+                        Ok::<_, certrax::Error>((progress, index.storage_metrics()?))
                     })
                     .await;
                     match snapshot {
-                        Ok(Ok(progress)) => print_stream_progress(&progress),
+                        Ok(Ok((progress, storage))) => {
+                            print_stream_progress(&progress, &storage, &fetch_gate, &mut previous);
+                        }
                         Ok(Err(error)) => eprintln!("progress unavailable: {error}"),
                         Err(error) => eprintln!("progress worker failed: {error}"),
                     }
@@ -730,7 +833,12 @@ fn spawn_stream_progress_reporter(
     });
 }
 
-fn print_stream_progress(progress: &[certrax::LogIngestionProgress]) {
+fn print_stream_progress(
+    progress: &[certrax::LogIngestionProgress],
+    storage: &certrax::StorageMetrics,
+    fetch_gate: &certrax::GlobalFetchConcurrency,
+    previous: &mut Option<(std::time::Instant, u128, u128)>,
+) {
     let mut downloading = 0_usize;
     let mut verifying = 0_usize;
     let mut promoting = 0_usize;
@@ -738,25 +846,48 @@ fn print_stream_progress(progress: &[certrax::LogIngestionProgress]) {
     let mut staged = 0_u128;
     let mut durable = 0_u128;
     let mut target = 0_u128;
+    let mut skipped = 0_u128;
     for log in progress {
-        staged += u128::from(log.staged_entries);
-        durable += u128::from(log.durable_entries);
-        target += u128::from(log.target_entries);
+        staged += u128::from(log.staged_entries.saturating_sub(log.start_leaf));
+        durable += u128::from(log.durable_entries.saturating_sub(log.start_leaf));
+        target += u128::from(log.target_entries.saturating_sub(log.start_leaf));
+        skipped += u128::from(log.start_leaf);
         if !log.has_staging {
             polling += 1;
         } else if log.staged_entries < log.target_entries {
             downloading += 1;
         } else if !log.root_verified {
             verifying += 1;
-        } else {
+        } else if log.durable_entries < log.target_entries {
             promoting += 1;
+        } else {
+            polling += 1;
         }
     }
+    let now = std::time::Instant::now();
+    let (fetch_rate, index_rate) = previous.map_or((0.0, 0.0), |(time, fetched, indexed)| {
+        let seconds = now.duration_since(time).as_secs_f64().max(f64::EPSILON);
+        (
+            staged.saturating_sub(fetched) as f64 / seconds,
+            durable.saturating_sub(indexed) as f64 / seconds,
+        )
+    });
+    *previous = Some((now, staged, durable));
+    let debt: u128 = storage
+        .column_families
+        .iter()
+        .map(|cf| u128::from(cf.pending_compaction_bytes))
+        .sum();
+    let (active, rate_limits, timeouts) = fetch_gate.metrics();
     eprintln!(
-        "progress: logs={} downloading={downloading} verifying={verifying} promoting={promoting} polling={polling} fetched={staged}/{target} ({:.2}%) indexed={durable}/{target} ({:.2}%)",
+        "progress: logs={} downloading={downloading} verifying={verifying} promoting={promoting} polling={polling} fetched={staged}/{target} ({:.2}%) indexed={durable}/{target} ({:.2}%) fetched/s={fetch_rate:.0} indexed/s={index_rate:.0} skipped={skipped} active_ranges={active}/{} retry429={rate_limits} retry_timeout={timeouts} compaction_gib={:.2} db_stopped={} db_limit_bps={}",
         progress.len(),
         progress_percent(staged, target),
         progress_percent(durable, target),
+        fetch_gate.maximum(),
+        debt as f64 / (1024.0 * 1024.0 * 1024.0),
+        storage.write_stopped,
+        storage.delayed_write_rate,
     );
 }
 
@@ -780,6 +911,7 @@ async fn run_rfc_streams(
         clients.iter().map(|client| client.log_id()).collect(),
         clients.len(),
         0,
+        config.global_fetch_concurrency.clone(),
         shutdown_rx.clone(),
     );
 
@@ -802,8 +934,14 @@ async fn run_rfc_streams(
     while let Some(joined) = workers.join_next().await {
         match joined {
             Ok((_, Ok(()))) => {}
-            Ok((log_id, Err(error))) => failures.push(format!("{log_id}: {error}")),
-            Err(error) => failures.push(format!("worker: {error}")),
+            Ok((log_id, Err(error))) => {
+                eprintln!("stream failed: {log_id}: {error}");
+                failures.push(format!("{log_id}: {error}"));
+            }
+            Err(error) => {
+                eprintln!("stream worker failed: {error}");
+                failures.push(format!("worker: {error}"));
+            }
         }
         if workers.is_empty() {
             let _ = shutdown_tx.send(true);
@@ -831,6 +969,7 @@ async fn run_static_streams(
         clients.iter().map(|client| client.log_id()).collect(),
         0,
         clients.len(),
+        config.global_fetch_concurrency.clone(),
         shutdown_rx.clone(),
     );
 
@@ -853,8 +992,14 @@ async fn run_static_streams(
     while let Some(joined) = workers.join_next().await {
         match joined {
             Ok((_, Ok(()))) => {}
-            Ok((log_id, Err(error))) => failures.push(format!("{log_id}: {error}")),
-            Err(error) => failures.push(format!("worker: {error}")),
+            Ok((log_id, Err(error))) => {
+                eprintln!("stream failed: {log_id}: {error}");
+                failures.push(format!("{log_id}: {error}"));
+            }
+            Err(error) => {
+                eprintln!("stream worker failed: {error}");
+                failures.push(format!("worker: {error}"));
+            }
         }
         if workers.is_empty() {
             let _ = shutdown_tx.send(true);
@@ -890,6 +1035,7 @@ async fn run_mixed_streams(
         log_ids,
         rfc_count,
         static_count,
+        config.global_fetch_concurrency.clone(),
         shutdown_rx.clone(),
     );
 
@@ -927,9 +1073,13 @@ async fn run_mixed_streams(
         match joined {
             Ok((_, _, Ok(()))) => {}
             Ok((protocol, log_id, Err(error))) => {
+                eprintln!("stream failed: {protocol}/{log_id}: {error}");
                 failures.push(format!("{protocol}/{log_id}: {error}"));
             }
-            Err(error) => failures.push(format!("worker: {error}")),
+            Err(error) => {
+                eprintln!("stream worker failed: {error}");
+                failures.push(format!("worker: {error}"));
+            }
         }
         if workers.is_empty() {
             let _ = shutdown_tx.send(true);
@@ -971,5 +1121,102 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_at_head_is_explicit_and_only_available_on_stream_commands() {
+        for command in ["stream-rfc", "stream-static", "stream-registry"] {
+            let selector = if command == "stream-registry" {
+                "--state"
+            } else {
+                "--log-id"
+            };
+            for enabled in [false, true] {
+                let mut args = vec!["certrax", command, selector, "usable"];
+                if enabled {
+                    args.push("--start-at-head");
+                }
+                let cli = Cli::try_parse_from(args).unwrap();
+                let (start, arguments) = match cli.command {
+                    Command::StreamRfc {
+                        start_at_head,
+                        backfill,
+                        ..
+                    }
+                    | Command::StreamStatic {
+                        start_at_head,
+                        backfill,
+                        ..
+                    }
+                    | Command::StreamRegistry {
+                        start_at_head,
+                        backfill,
+                        ..
+                    } => (start_at_head, backfill),
+                    _ => panic!("unexpected command"),
+                };
+                assert_eq!(streaming_config(arguments, start).start_at_head, enabled);
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["certrax", "backfill-rfc", "log", "--start-at-head"]).is_err()
+        );
+    }
+
+    #[test]
+    fn storage_cli_preserves_sync_and_maps_independent_batch_limits() {
+        let cli = Cli::try_parse_from([
+            "certrax",
+            "stream-registry",
+            "--state",
+            "usable",
+            "--range-entries",
+            "256",
+            "--commit-batch-entries",
+            "8192",
+            "--commit-batch-mib",
+            "8",
+            "--write-buffer-mib",
+            "2048",
+            "--staging-write-buffer-mib",
+            "512",
+            "--db-max-open-files",
+            "4096",
+        ])
+        .unwrap();
+        let storage = cli.storage.index_config().unwrap();
+        assert!(storage.durable_writes);
+        assert_eq!(storage.write_buffer_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(storage.staging_write_buffer_bytes, 512 * 1024 * 1024);
+        assert_eq!(storage.max_open_files, 4096);
+        let Command::StreamRegistry { backfill, .. } = cli.command else {
+            panic!("wrong command")
+        };
+        let config = BackfillConfig::from(backfill);
+        assert_eq!(config.range_entries, 256);
+        assert_eq!(config.commit_batch_entries, 8192);
+        assert_eq!(config.commit_batch_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn relaxed_durability_requires_explicit_flag_and_zero_budgets_are_rejected() {
+        let cli = Cli::try_parse_from(["certrax", "--relaxed-durability", "init"]).unwrap();
+        assert!(!cli.storage.index_config().unwrap().durable_writes);
+        for flag in [
+            "--write-buffer-mib",
+            "--block-cache-mib",
+            "--staging-write-buffer-mib",
+            "--staging-sst-mib",
+            "--db-background-threads",
+            "--db-max-open-files",
+        ] {
+            let cli = Cli::try_parse_from(["certrax", flag, "0", "init"]).unwrap();
+            assert!(cli.storage.index_config().is_err(), "accepted {flag}=0");
+        }
     }
 }

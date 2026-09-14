@@ -17,7 +17,7 @@ use x509_parser::prelude::{FromDer, GeneralName, SubjectPublicKeyInfo};
 use crate::error::{Error, Result};
 use crate::http::get_limited;
 use crate::merkle::{
-    Hash32, empty_root, hash_leaf, verify_consistency_proof, verify_inclusion_proof,
+    Hash32, MerkleFrontier, empty_root, hash_leaf, verify_consistency_proof, verify_inclusion_proof,
 };
 use crate::model::{CertificateInput, CtEntry, EntryType, LogId, VerifiedTreeHead};
 use crate::registry::LogDescriptor;
@@ -293,6 +293,43 @@ impl Rfc6962Client {
         ))
     }
 
+    /// Authenticate the compact prefix with one rightmost-leaf proof, without
+    /// downloading or indexing the historical prefix.
+    pub async fn bootstrap_frontier(&self, head: &VerifiedTreeHead) -> Result<MerkleFrontier> {
+        if head.log_id != self.log_id {
+            return Err(Error::MixedLogHead {
+                expected: self.log_id,
+                actual: head.log_id,
+            });
+        }
+        if head.tree_size == 0 {
+            if head.root_hash != empty_root() {
+                return Err(Error::SourceProtocol(
+                    "nonempty root for empty tree".to_owned(),
+                ));
+            }
+            return Ok(MerkleFrontier::new());
+        }
+        let mut url = self.endpoint("ct/v1/get-entry-and-proof")?;
+        url.query_pairs_mut()
+            .append_pair("leaf_index", &(head.tree_size - 1).to_string())
+            .append_pair("tree_size", &head.tree_size.to_string());
+        let body = get_limited(&self.http, url, MAX_ENTRY_PROOF_BYTES).await?;
+        let response: EntryAndProofResponse = serde_json::from_slice(&body)?;
+        let leaf = decode_base64("leaf_input", &response.leaf_input)?;
+        let proof = response
+            .audit_path
+            .iter()
+            .map(|node| decode_hash("audit_path node", node))
+            .collect::<Result<Vec<_>>>()?;
+        MerkleFrontier::from_last_leaf_proof(
+            head.tree_size,
+            hash_leaf(&leaf),
+            &proof,
+            &head.root_hash,
+        )
+    }
+
     fn endpoint(&self, relative: &str) -> Result<Url> {
         self.base_url.join(relative).map_err(|error| {
             Error::Registry(format!(
@@ -375,10 +412,28 @@ where
 
     // A crash during an older target must finish that authenticated session
     // before a newer STH can start a distinct staging generation.
-    let effective_head = index
-        .staging_state(source.log_id())?
-        .map_or(proposed_head, |state| state.target_head);
-    let mut state = index.prepare_staging(&effective_head)?;
+    let index_for_prepare = index.clone();
+    let proposed_size = proposed_head.tree_size;
+    let prepared = tokio::task::spawn_blocking(move || {
+        if index_for_prepare.is_head_current(&proposed_head)? {
+            return Ok::<_, Error>(None);
+        }
+        let effective_head = index_for_prepare
+            .staging_state(proposed_head.log_id)?
+            .map_or(proposed_head, |state| state.target_head);
+        index_for_prepare.prepare_staging(&effective_head).map(Some)
+    })
+    .await
+    .map_err(|error| Error::WorkerJoin(error.to_string()))??;
+    let Some(mut state) = prepared else {
+        return Ok(BackfillOutcome {
+            first_leaf: proposed_size,
+            next_leaf: proposed_size,
+            entries_committed: 0,
+            ranges_fetched: 0,
+        });
+    };
+    let effective_head = state.target_head.clone();
     let first_leaf = state.base_size;
     let mut ranges_fetched = 0_u64;
 
@@ -387,13 +442,33 @@ where
         let mut next_stage = state.next_staged;
         let mut retry_queue = VecDeque::new();
         let mut pending = BTreeMap::<u64, Vec<CtEntry>>::new();
-        let mut workers = JoinSet::new();
+        let mut workers = JoinSet::<Result<FetchedRange>>::new();
         let head = Arc::new(effective_head.clone());
 
         while next_stage < head.tree_size {
-            while let Some(entries) = pending.remove(&next_stage) {
+            // Drain completions accumulated during the last durable write so
+            // contiguous short responses can share the next WAL sync.
+            while let Some(joined) = workers.try_join_next() {
+                let fetched = joined.map_err(|error| Error::WorkerJoin(error.to_string()))??;
+                accept_fetched_range(fetched, &mut pending, &mut retry_queue)?;
+                ranges_fetched += 1;
+            }
+            while let Some(mut entries) = pending.remove(&next_stage) {
                 if shutdown_requested(shutdown.as_ref()) {
                     return Err(Error::Shutdown);
+                }
+                let mut bytes = staging_payload_bytes(&entries);
+                while entries.len() < config.commit_batch_entries {
+                    let end = next_stage + entries.len() as u64;
+                    let Some(next) = pending.get(&end) else { break };
+                    let next_bytes = staging_payload_bytes(next);
+                    if entries.len().saturating_add(next.len()) > config.commit_batch_entries
+                        || bytes.saturating_add(next_bytes) > config.commit_batch_bytes
+                    {
+                        break;
+                    }
+                    entries.extend(pending.remove(&end).expect("contiguous range exists"));
+                    bytes = bytes.saturating_add(next_bytes);
                 }
                 let index_for_stage = index.clone();
                 let log_id = source.log_id();
@@ -452,38 +527,30 @@ where
             })?;
             let fetched = joined.map_err(|error| Error::WorkerJoin(error.to_string()))??;
             ranges_fetched += 1;
-            let returned_end = fetched
-                .requested_start
-                .checked_add(fetched.entries.len() as u64)
-                .ok_or_else(|| Error::SourceProtocol("leaf index overflow".to_owned()))?;
-            if returned_end < fetched.requested_end {
-                retry_queue.push_front((returned_end, fetched.requested_end));
-            }
-            if pending
-                .insert(fetched.requested_start, fetched.entries)
-                .is_some()
-            {
-                return Err(Error::SourceProtocol(format!(
-                    "duplicate RFC range at leaf {}",
-                    fetched.requested_start
-                )));
-            }
+            accept_fetched_range(fetched, &mut pending, &mut retry_queue)?;
         }
 
         if shutdown_requested(shutdown.as_ref()) {
             return Err(Error::Shutdown);
         }
-        state = match index.verify_staging_root(source.log_id()) {
-            Ok(state) => state,
-            Err(error) => {
-                index.abort_staging(source.log_id())?;
-                return Err(error);
+        let index_for_verify = index.clone();
+        let log_id = source.log_id();
+        state = tokio::task::spawn_blocking(move || {
+            match index_for_verify.verify_staging_root(log_id) {
+                Ok(state) => Ok(state),
+                Err(error) => {
+                    index_for_verify.abort_staging(log_id)?;
+                    Err(error)
+                }
             }
-        };
+        })
+        .await
+        .map_err(|error| Error::WorkerJoin(error.to_string()))??;
     }
 
     let promotion = config.promotion.clone();
-    let maximum_batch = config.range_entries as usize;
+    let maximum_batch = config.commit_batch_entries;
+    let maximum_batch_bytes = config.commit_batch_bytes;
     let index_for_promotion = index.clone();
     let state_for_promotion = state.clone();
     let shutdown_for_promotion = shutdown.clone();
@@ -501,6 +568,7 @@ where
             &index_for_promotion,
             &state_for_promotion,
             maximum_batch,
+            maximum_batch_bytes,
             shutdown_for_promotion.as_ref(),
         ),
     })
@@ -512,6 +580,39 @@ where
         entries_committed: state.target_head.tree_size - first_leaf,
         ranges_fetched,
     })
+}
+
+fn staging_payload_bytes(entries: &[CtEntry]) -> usize {
+    entries.iter().fold(0_usize, |total, entry| {
+        total
+            .saturating_add(entry.leaf_input.len())
+            .saturating_add(entry.extra_data.len())
+            .saturating_add(entry.certificate.as_ref().map_or(0, |cert| cert.der.len()))
+    })
+}
+
+fn accept_fetched_range(
+    fetched: FetchedRange,
+    pending: &mut BTreeMap<u64, Vec<CtEntry>>,
+    retry_queue: &mut VecDeque<(u64, u64)>,
+) -> Result<()> {
+    let returned_end = fetched
+        .requested_start
+        .checked_add(fetched.entries.len() as u64)
+        .ok_or_else(|| Error::SourceProtocol("leaf index overflow".to_owned()))?;
+    if returned_end < fetched.requested_end {
+        retry_queue.push_front((returned_end, fetched.requested_end));
+    }
+    if pending
+        .insert(fetched.requested_start, fetched.entries)
+        .is_some()
+    {
+        return Err(Error::SourceProtocol(format!(
+            "duplicate RFC range at leaf {}",
+            fetched.requested_start
+        )));
+    }
+    Ok(())
 }
 
 async fn fetch_entries_with_retry<S>(
@@ -616,6 +717,7 @@ fn promote_verified_staging(
     index: &RocksIndex,
     state: &crate::store::StagingState,
     maximum_batch: usize,
+    maximum_batch_bytes: usize,
     shutdown: Option<&watch::Receiver<bool>>,
 ) -> Result<()> {
     let log_id = state.target_head.log_id;
@@ -624,7 +726,12 @@ fn promote_verified_staging(
         if shutdown_requested(shutdown) {
             return Err(Error::Shutdown);
         }
-        let entries = index.staged_entries(log_id, cursor, maximum_batch.max(1))?;
+        let entries = index.staged_entries_bounded(
+            log_id,
+            cursor,
+            maximum_batch.max(1),
+            maximum_batch_bytes,
+        )?;
         let end = cursor
             .checked_add(entries.len() as u64)
             .ok_or_else(|| Error::SourceProtocol("promotion cursor overflow".to_owned()))?;
@@ -678,6 +785,12 @@ pub async fn stream_rfc6962(
             () = wait_for_shutdown(&mut shutdown) => return Ok(()),
             result = client.verified_tree_head(previous.as_ref()) => result?,
         };
+        if config.start_at_head {
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                result = crate::stream::bootstrap_stream(&index, &head, &config, || client.bootstrap_frontier(&head)) => { result?; }
+            }
+        }
         match backfill_staged_source_with_shutdown(
             Arc::clone(&client),
             index.clone(),
@@ -1012,6 +1125,105 @@ mod tests {
         spki
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_at_head_stream_bootstraps_then_resumes_new_entries_after_reopen() {
+        use crate::test_support::{HttpFixture, sign_head, signing_key};
+        let (key, spki, log_id) = signing_key();
+        let leaves: Vec<_> = (0..8)
+            .map(|i| format!("test-leaf-{i}").into_bytes())
+            .collect();
+        let roots: Vec<_> = [4, 8]
+            .into_iter()
+            .map(|size| {
+                let mut f = MerkleFrontier::new();
+                for leaf in &leaves[..size] {
+                    f.append_leaf_input(leaf).unwrap();
+                }
+                f.root().unwrap()
+            })
+            .collect();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let heads: Vec<_> = [4_u64, 8].into_iter().zip(&roots).map(|(size, root)| {
+            let (timestamp, signature) = sign_head(&key, size, root);
+            serde_json::to_vec(&serde_json::json!({"tree_size": size, "timestamp": timestamp,
+                "sha256_root_hash": b64.encode(root), "tree_head_signature": b64.encode(signature)})).unwrap()
+        }).collect();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let serving = phase.clone();
+        let fixture = HttpFixture::new(move |path| {
+            let parsed = Url::parse(&format!("http://fixture{path}")).unwrap();
+            let params: BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+            let body = match parsed.path() {
+                "/ct/v1/get-sth" => return (200, heads[serving.load(Ordering::SeqCst)].clone()),
+                "/ct/v1/get-entry-and-proof" => {
+                    assert_eq!(params["leaf_index"], "3");
+                    assert_eq!(params["tree_size"], "4");
+                    serde_json::json!({"leaf_input": b64.encode(&leaves[3]), "extra_data": "",
+                        "audit_path": [b64.encode(hash_leaf(&leaves[2])), b64.encode(crate::merkle::hash_children(&hash_leaf(&leaves[0]), &hash_leaf(&leaves[1])))]})
+                }
+                "/ct/v1/get-sth-consistency" => {
+                    assert_eq!(params["first"], "4");
+                    assert_eq!(params["second"], "8");
+                    let mut f = MerkleFrontier::new();
+                    for leaf in &leaves[4..] {
+                        f.append_leaf_input(leaf).unwrap();
+                    }
+                    serde_json::json!({"consistency": [b64.encode(f.root().unwrap())]})
+                }
+                "/ct/v1/get-entries" => {
+                    let start: usize = params["start"].parse().unwrap();
+                    let end: usize = params["end"].parse().unwrap();
+                    assert!(start >= 4 && end < 8, "historical leaf requested");
+                    serde_json::json!({"entries": leaves[start..=end].iter().map(|leaf| serde_json::json!({"leaf_input": b64.encode(leaf), "extra_data": ""})).collect::<Vec<_>>()})
+                }
+                _ => panic!("unexpected request {path}"),
+            };
+            (200, serde_json::to_vec(&body).unwrap())
+        });
+        let client = Arc::new(
+            Rfc6962Client::new(reqwest::Client::new(), log_id, spki, fixture.url.clone()).unwrap(),
+        );
+        let (directory, mut index) = database();
+        let config = BackfillConfig {
+            start_at_head: true,
+            poll_interval: Duration::from_millis(10),
+            ..backfill_config()
+        };
+        for target in [4, 8] {
+            let (tx, rx) = watch::channel(false);
+            let task = tokio::spawn(stream_rfc6962(
+                client.clone(),
+                index.clone(),
+                config.clone(),
+                rx,
+            ));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while index.log_cursor(log_id).unwrap() != target {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tx.send(true).unwrap();
+            task.await.unwrap().unwrap();
+            assert_eq!(index.ingestion_start(log_id).unwrap(), 4);
+            let progress = index.ingestion_progress(log_id).unwrap();
+            assert_eq!(progress.durable_entries - progress.start_leaf, target - 4);
+            drop(index);
+            index = RocksIndex::open(directory.path(), IndexConfig::default()).unwrap();
+            phase.store(1, Ordering::SeqCst);
+        }
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|p| p.starts_with("/ct/v1/get-entry-and-proof"))
+                .count(),
+            1
+        );
+        assert!(requests.iter().any(|p| p.starts_with("/ct/v1/get-entries")));
+    }
+
     #[test]
     fn verifies_rfc6962_ecdsa_sth_signature_and_rejects_mutation() {
         let random = SystemRandom::new();
@@ -1190,7 +1402,10 @@ mod tests {
 
     fn backfill_config() -> BackfillConfig {
         BackfillConfig {
+            start_at_head: false,
             range_entries: 5,
+            commit_batch_entries: 5,
+            commit_batch_bytes: 16 * 1024 * 1024,
             max_in_flight_ranges: 4,
             global_fetch_concurrency: crate::stream::GlobalFetchConcurrency::new(2),
             max_attempts: 2,
@@ -1231,6 +1446,35 @@ mod tests {
             31
         );
         assert!(index.staging_state(source.log_id).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unchanged_heads_do_not_write_or_create_staging() {
+        let (_directory, index) = database();
+        let source = Arc::new(MockRfcSource::new(17, 2));
+        let mut config = backfill_config();
+        config.commit_batch_entries = 16;
+        backfill_staged_source(source.clone(), index.clone(), source.head(), &config)
+            .await
+            .unwrap();
+        let sequence = index.storage_metrics().unwrap().sequence_number;
+        for _ in 0..10 {
+            let mut head = source.head();
+            head.signed_payload = b"new signature, unchanged size and root".to_vec();
+            let outcome = backfill_staged_source(source.clone(), index.clone(), head, &config)
+                .await
+                .unwrap();
+            assert_eq!(outcome.entries_committed, 0);
+            assert_eq!(outcome.ranges_fetched, 0);
+            assert!(index.staging_state(source.log_id).unwrap().is_none());
+        }
+        assert_eq!(index.storage_metrics().unwrap().sequence_number, sequence);
+        let mut conflicting = source.head();
+        conflicting.root_hash[0] ^= 1;
+        assert!(matches!(
+            backfill_staged_source(source, index, conflicting, &config).await,
+            Err(Error::TreeHeadConflict { .. })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

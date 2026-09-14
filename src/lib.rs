@@ -18,6 +18,8 @@ pub mod rfc6962;
 pub mod static_ct;
 pub mod store;
 pub mod stream;
+#[cfg(test)]
+mod test_support;
 mod validity;
 
 pub use domain::{DomainName, NamePattern, NormalizedDnsName};
