@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,6 +184,14 @@ enum Command {
     /// Query exact or descendant (`*.example.com`) DNS names.
     Query {
         pattern: String,
+        /// Read a database another process is streaming into, without taking
+        /// its lock. The view includes everything the writer has published.
+        #[arg(long)]
+        follow: bool,
+        /// Scratch directory for the follower's own metadata. Defaults to
+        /// `<database>.follower`.
+        #[arg(long, requires = "follow")]
+        follow_path: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
         limit: usize,
         #[arg(long)]
@@ -672,6 +680,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Query {
             pattern,
+            follow,
+            follow_path,
             limit,
             scan_budget,
             validity_bucket_budget,
@@ -682,7 +692,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             expires_before_ms,
             valid_at_ms,
         } => {
-            let index = RocksIndex::open(&cli.database, index_config.clone())?;
+            let index = if follow {
+                let follower_path = follow_path.unwrap_or_else(|| follower_path(&cli.database));
+                let index =
+                    RocksIndex::open_secondary(&cli.database, follower_path, index_config.clone())?;
+                index.catch_up_with_primary()?;
+                index
+            } else {
+                RocksIndex::open(&cli.database, index_config.clone())?
+            };
             let mut query = Query::new(NamePattern::parse(&pattern)?);
             query.limit = limit;
             query.scan_budget = scan_budget.unwrap_or_else(|| limit.saturating_mul(16));
@@ -710,6 +728,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Sibling of the primary directory, so repeat follower opens reuse their
+/// cached manifest state instead of rebuilding it per query.
+fn follower_path(database: &Path) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(".follower");
+    PathBuf::from(path)
 }
 
 async fn fetch_registry() -> certrax::Result<certrax::Registry> {

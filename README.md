@@ -160,6 +160,22 @@ The response is JSON. Results are in descending `notBefore` order. If
 Time fields are signed Unix milliseconds; CLI values are dimensionally
 milliseconds, not seconds.
 
+RocksDB grants one process exclusive write access, so a plain `query` against
+a database a `stream-*` command is writing fails on the LOCK file. `--follow`
+opens a read-only secondary instance instead, which leaves the writer's lock
+untouched:
+
+```sh
+cargo run --release -- --database ./certrax-live.db query '*.example.com' \
+  --follow --limit 100
+```
+
+The follower keeps its own metadata in `<database>.follower`, overridable with
+`--follow-path`. It sees everything the writer has published to the manifest,
+which trails the writer's open memtables; each invocation catches up before
+querying. Within one invocation the view is frozen, so a cursor-paged scan is
+consistent even though it takes no RocksDB snapshot.
+
 Protocol operations are explicit:
 
 ```sh

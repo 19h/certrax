@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use rocksdb::{
-    BlockBasedIndexType, BlockBasedOptions, ColumnFamilyDescriptor, DBWithThreadMode, Direction,
-    FlushOptions, IngestExternalFileOptions, IteratorMode, MultiThreaded, Options, ReadOptions,
-    SliceTransform, WaitForCompactOptions, WriteBatch, WriteOptions,
+    AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, ColumnFamilyDescriptor,
+    DBRawIteratorWithThreadMode, DBWithThreadMode, Direction, FlushOptions,
+    IngestExternalFileOptions, IteratorMode, MultiThreaded, Options, ReadOptions, SliceTransform,
+    SnapshotWithThreadMode, WaitForCompactOptions, WriteBatch, WriteOptions,
 };
 
 use crate::bulk::{BulkColumn, ExternalSorter, discover_sst_files};
@@ -197,33 +198,68 @@ pub struct RocksIndex {
     writer: Arc<RwLock<()>>,
     staging_writers: Arc<[Mutex<()>; 256]>,
     durable_writes: bool,
+    /// True when this handle is a read-only follower of another process's
+    /// primary instance, which cannot write and must be caught up explicitly.
+    secondary: bool,
+}
+
+/// A consistent read position for one query.
+///
+/// A primary instance pins a RocksDB snapshot, because compaction and
+/// concurrent commits would otherwise let the posting scan and the metadata
+/// lookups disagree. A secondary instance cannot take a snapshot, and does not
+/// need one: its view of the LSM only advances inside
+/// [`RocksIndex::catch_up_with_primary`], so plain reads between two catch-ups
+/// are already consistent.
+enum ReadView<'a> {
+    Snapshot(SnapshotWithThreadMode<'a, DBWithThreadMode<MultiThreaded>>),
+    Follower(&'a DBWithThreadMode<MultiThreaded>),
+}
+
+impl ReadView<'_> {
+    fn get_cf(
+        &self,
+        cf: &impl AsColumnFamilyRef,
+        key: impl AsRef<[u8]>,
+    ) -> std::result::Result<Option<Vec<u8>>, rocksdb::Error> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.get_cf(cf, key),
+            Self::Follower(db) => db.get_cf(cf, key),
+        }
+    }
+
+    fn multi_get_cf<'b, K, I, W>(
+        &self,
+        keys_cf: I,
+    ) -> Vec<std::result::Result<Option<Vec<u8>>, rocksdb::Error>>
+    where
+        K: AsRef<[u8]>,
+        I: IntoIterator<Item = (&'b W, K)>,
+        W: AsColumnFamilyRef + 'b,
+    {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.multi_get_cf(keys_cf),
+            Self::Follower(db) => db.multi_get_cf(keys_cf),
+        }
+    }
+
+    fn raw_iterator_cf_opt(
+        &self,
+        cf: &impl AsColumnFamilyRef,
+        read_options: ReadOptions,
+    ) -> DBRawIteratorWithThreadMode<'_, DBWithThreadMode<MultiThreaded>> {
+        match self {
+            Self::Snapshot(snapshot) => snapshot.raw_iterator_cf_opt(cf, read_options),
+            Self::Follower(db) => db.raw_iterator_cf_opt(cf, read_options),
+        }
+    }
 }
 
 impl RocksIndex {
     pub fn open(path: impl AsRef<Path>, config: IndexConfig) -> Result<Self> {
-        let mut db_options = Options::default();
+        let (mut db_options, descriptors) = Self::open_arguments(&config);
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
-        db_options.set_max_background_jobs(config.background_threads);
-        db_options.set_max_open_files(config.max_open_files);
-        db_options.set_bytes_per_sync(4 * 1024 * 1024);
-        db_options.set_wal_bytes_per_sync(1024 * 1024);
-        db_options.set_db_write_buffer_size(config.write_buffer_bytes);
-        db_options.increase_parallelism(config.background_threads);
-
-        let cache = rocksdb::Cache::new_lru_cache(config.block_cache_bytes);
-        let descriptors = ALL_CFS.iter().map(|name| {
-            let options = if *name == CF_STAGED_ENTRY {
-                staging_options(cache.clone(), &config)
-            } else if *name == CF_NAME_EXACT || *name == CF_NAME_SUFFIX {
-                index_options(cache.clone())
-            } else if *name == CF_NAME_SUFFIX_VALIDITY_HIERARCHY {
-                validity_summary_options(cache.clone())
-            } else {
-                value_options(cache.clone())
-            };
-            ColumnFamilyDescriptor::new(*name, options)
-        });
 
         let db =
             DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_options, path, descriptors)?;
@@ -232,9 +268,85 @@ impl RocksIndex {
             writer: Arc::new(RwLock::new(())),
             staging_writers: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             durable_writes: config.durable_writes,
+            secondary: false,
         };
         index.initialize_schema()?;
         Ok(index)
+    }
+
+    /// Opens a read-only follower of a database another process holds open for
+    /// writing. The primary's LOCK is untouched; the follower reads the
+    /// manifest and SSTs the primary has already published, and needs its own
+    /// writable `secondary_path` for per-instance metadata. The view is a
+    /// point-in-time snapshot of the primary until
+    /// [`Self::catch_up_with_primary`] advances it.
+    pub fn open_secondary(
+        path: impl AsRef<Path>,
+        secondary_path: impl AsRef<Path>,
+        config: IndexConfig,
+    ) -> Result<Self> {
+        let secondary_path = secondary_path.as_ref();
+        fs::create_dir_all(secondary_path)?;
+        let (mut db_options, descriptors) = Self::open_arguments(&config);
+        db_options.create_if_missing(false);
+
+        let db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors_as_secondary(
+            &db_options,
+            path.as_ref(),
+            secondary_path,
+            descriptors,
+        )?;
+        let index = Self {
+            db: Arc::new(db),
+            writer: Arc::new(RwLock::new(())),
+            staging_writers: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            durable_writes: false,
+            secondary: true,
+        };
+        index.verify_schema()?;
+        Ok(index)
+    }
+
+    /// Replays everything the primary has published since this follower last
+    /// looked. A no-op on a primary instance.
+    pub fn catch_up_with_primary(&self) -> Result<()> {
+        if self.secondary {
+            self.db.try_catch_up_with_primary()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_secondary(&self) -> bool {
+        self.secondary
+    }
+
+    fn open_arguments(config: &IndexConfig) -> (Options, Vec<ColumnFamilyDescriptor>) {
+        let mut db_options = Options::default();
+        db_options.set_max_background_jobs(config.background_threads);
+        db_options.set_max_open_files(config.max_open_files);
+        db_options.set_bytes_per_sync(4 * 1024 * 1024);
+        db_options.set_wal_bytes_per_sync(1024 * 1024);
+        db_options.set_db_write_buffer_size(config.write_buffer_bytes);
+        db_options.increase_parallelism(config.background_threads);
+
+        let cache = rocksdb::Cache::new_lru_cache(config.block_cache_bytes);
+        let descriptors = ALL_CFS
+            .iter()
+            .map(|name| {
+                let options = if *name == CF_STAGED_ENTRY {
+                    staging_options(cache.clone(), config)
+                } else if *name == CF_NAME_EXACT || *name == CF_NAME_SUFFIX {
+                    index_options(cache.clone())
+                } else if *name == CF_NAME_SUFFIX_VALIDITY_HIERARCHY {
+                    validity_summary_options(cache.clone())
+                } else {
+                    value_options(cache.clone())
+                };
+                ColumnFamilyDescriptor::new(*name, options)
+            })
+            .collect();
+        (db_options, descriptors)
     }
 
     /// Atomically stores raw leaves, all newly observed certificates and index
@@ -1578,7 +1690,11 @@ impl RocksIndex {
         let mut read_options = ReadOptions::default();
         read_options.set_prefix_same_as_start(true);
         read_options.set_pin_data(true);
-        let snapshot = self.db.snapshot();
+        let snapshot = if self.secondary {
+            ReadView::Follower(&self.db)
+        } else {
+            ReadView::Snapshot(self.db.snapshot())
+        };
         if let Some(state) = snapshot.get_cf(&self.cf(CF_BULK_PROMOTION)?, BULK_PROMOTION_KEY)? {
             let state: BulkPromotionState = decode(CF_BULK_PROMOTION, state.as_ref())?;
             return Err(Error::BulkPromotionInProgress {
@@ -1885,17 +2001,24 @@ impl RocksIndex {
 
     fn initialize_schema(&self) -> Result<()> {
         let cf = self.cf(CF_DEFAULT)?;
+        if self.db.get_cf(&cf, SCHEMA_VERSION_KEY)?.is_none() {
+            let mut batch = WriteBatch::default();
+            batch.put_cf(&cf, SCHEMA_VERSION_KEY, SCHEMA_VERSION.to_be_bytes());
+            batch.put_cf(
+                &cf,
+                VALIDITY_SUMMARIES_READY_KEY,
+                VALIDITY_SUMMARIES_READY_VALUE,
+            );
+            return self.write_batch(batch);
+        }
+        self.verify_schema()
+    }
+
+    /// Accepts an already-initialized schema without writing, so a read-only
+    /// follower can reject a version it cannot interpret.
+    fn verify_schema(&self) -> Result<()> {
+        let cf = self.cf(CF_DEFAULT)?;
         match self.db.get_cf(&cf, SCHEMA_VERSION_KEY)? {
-            None => {
-                let mut batch = WriteBatch::default();
-                batch.put_cf(&cf, SCHEMA_VERSION_KEY, SCHEMA_VERSION.to_be_bytes());
-                batch.put_cf(
-                    &cf,
-                    VALIDITY_SUMMARIES_READY_KEY,
-                    VALIDITY_SUMMARIES_READY_VALUE,
-                );
-                self.write_batch(batch)
-            }
             Some(value) if value.as_ref() == SCHEMA_VERSION.to_be_bytes() => Ok(()),
             Some(value) => Err(Error::CorruptValue {
                 column_family: CF_DEFAULT,
@@ -1904,6 +2027,10 @@ impl RocksIndex {
                     hex::encode(value),
                     SCHEMA_VERSION
                 ),
+            }),
+            None => Err(Error::CorruptValue {
+                column_family: CF_DEFAULT,
+                reason: "the database has no schema version; run `certrax init` first".to_owned(),
             }),
         }
     }
@@ -2478,6 +2605,49 @@ mod tests {
         )
         .unwrap();
         (directory, index)
+    }
+
+    #[test]
+    fn follower_queries_a_locked_primary_and_advances_only_on_catch_up() {
+        let (directory, primary) = database();
+        let follower_directory = tempfile::tempdir().unwrap();
+        let log_id = log(7);
+        primary
+            .commit_log_batch(
+                log_id,
+                0,
+                &[entry(log_id, 0, 1, 10, 20, &["a.example.com"])],
+            )
+            .unwrap();
+
+        // The follower opens while the primary still holds the LOCK, which a
+        // second primary open would fail on.
+        assert!(RocksIndex::open(directory.path(), IndexConfig::default()).is_err());
+        let follower = RocksIndex::open_secondary(
+            directory.path(),
+            follower_directory.path(),
+            IndexConfig::default(),
+        )
+        .unwrap();
+        assert!(follower.is_secondary());
+        follower.catch_up_with_primary().unwrap();
+
+        let query = Query::new(NamePattern::parse("*.example.com").unwrap());
+        assert_eq!(follower.query(&query).unwrap().results.len(), 1);
+
+        // A write the follower has not caught up to stays invisible, so a
+        // paged scan cannot observe a moving target mid-page.
+        primary
+            .commit_log_batch(
+                log_id,
+                1,
+                &[entry(log_id, 1, 2, 30, 40, &["b.example.com"])],
+            )
+            .unwrap();
+        assert_eq!(follower.query(&query).unwrap().results.len(), 1);
+
+        follower.catch_up_with_primary().unwrap();
+        assert_eq!(follower.query(&query).unwrap().results.len(), 2);
     }
 
     #[test]
